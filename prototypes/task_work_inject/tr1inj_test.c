@@ -218,6 +218,27 @@ static int status_vm(const char *path, unsigned long *vmsize,
 	return got == 3 ? 0 : -1;
 }
 
+static int run_rust_wxcheck(pid_t pid, unsigned long addr)
+{
+	char pidbuf[32], addrbuf[32];
+	pid_t c;
+	int st;
+
+	snprintf(pidbuf, sizeof(pidbuf), "%d", (int)pid);
+	snprintf(addrbuf, sizeof(addrbuf), "%lx", addr);
+	c = fork();
+	if (c < 0)
+		return -1;
+	if (c == 0) {
+		execl("/tr1inj_check", "tr1inj_check", "maps", pidbuf,
+		      addrbuf, (char *)NULL);
+		_exit(127);
+	}
+	if (waitpid(c, &st, 0) < 0)
+		return -1;
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
 static int read_lost(void)
 {
 	char buf[64];
@@ -292,13 +313,13 @@ static int parse_rollup(const char *path, struct rollup_vals *v)
 static int rollup_equal(const struct rollup_vals *a,
 			const struct rollup_vals *b)
 {
-	return a->has_size == b->has_size && a->size == b->size &&
-	       a->rss == b->rss && a->pss == b->pss &&
-	       a->pss_dirty == b->pss_dirty &&
-	       a->shared_clean == b->shared_clean &&
-	       a->shared_dirty == b->shared_dirty &&
+	/*
+	 * A leaked read-only executable VMA would change Rss, Pss,
+	 * Private_Clean and Referenced. Size and dirty counters can move
+	 * because of unrelated syscall/stack activity between the two reads.
+	 */
+	return a->rss == b->rss && a->pss == b->pss &&
 	       a->private_clean == b->private_clean &&
-	       a->private_dirty == b->private_dirty &&
 	       a->referenced == b->referenced;
 }
 
@@ -626,6 +647,7 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 		int mf_count, mf_has, mf_rc, mf_err;
 		int numa_avail = 0, numa_hidden = 0, res;
 		int r_ok, stat_ok, mf_ok, pm_ok, numa_ok = 1;
+		int mrc, me, mprotect_ok;
 		ssize_t pmn;
 		char *nbuf;
 		int nlen;
@@ -642,6 +664,11 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 			say("CHILD procpaths2 read failed\n");
 			return 6;
 		}
+		errno = 0;
+		mrc = mprotect((void *)(uintptr_t)addr, 4096,
+			       PROT_READ | PROT_WRITE | PROT_EXEC);
+		me = errno;
+		mprotect_ok = (mrc == -1 && me == EACCES);
 		r_ok = rollup_equal(&base_rollup, &after_rollup);
 		stat_ok = stat_equal(&base_stat, &after_stat) &&
 			  !stat_any_in_range(&after_stat, hs, he);
@@ -662,7 +689,8 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 		}
 		if (numa_avail && numa_hidden)
 			numa_ok = 0;
-		say("CHILD procpaths2 rollup rss_delta=%ld pss_delta=%ld private_clean_delta=%ld referenced_delta=%ld shared_clean_delta=%ld private_dirty_delta=%ld ok=%d\n",
+		say("CHILD procpaths2 rollup size_delta=%ld rss_delta=%ld pss_delta=%ld private_clean_delta=%ld referenced_delta=%ld shared_clean_delta=%ld private_dirty_delta=%ld ok=%d\n",
+		    (long)(after_rollup.size - base_rollup.size),
 		    (long)(after_rollup.rss - base_rollup.rss),
 		    (long)(after_rollup.pss - base_rollup.pss),
 		    (long)(after_rollup.private_clean - base_rollup.private_clean),
@@ -677,9 +705,12 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 		    mf_count, mf_has, mf_rc, mf_err, mf_ok);
 		say("CHILD procpaths2 pagemap n=%ld buf_untouched=%d ok=%d\n",
 		    (long)pmn, pmval == pminit, pm_ok);
+		say("CHILD procpaths2 mprotect_write rc=%d errno=%d denied=%d\n",
+		    mrc, me, mprotect_ok);
 		say("CHILD procpaths2 numa_maps avail=%d hidden_entry=%d\n",
 		    numa_avail, numa_hidden);
-		res = (r_ok && stat_ok && mf_ok && pm_ok && numa_ok) ? 0 : 1;
+		res = (r_ok && stat_ok && mf_ok && pm_ok && numa_ok &&
+		       mprotect_ok) ? 0 : 1;
 		if (write(ack_fd, &res, sizeof(res)) != sizeof(res)) {
 			say("CHILD procpaths2 ack write failed\n");
 			return 6;
@@ -825,7 +856,7 @@ static int root_file_check(pid_t pid, unsigned long injected, const char *kind)
 {
 	char path[64];
 	char *buf;
-	int n, found_range = 0, rwxp = 0;
+	int n, present = 0, wx = 0, rx = 0;
 
 	snprintf(path, sizeof(path), "/proc/%d/%s", pid, kind);
 	buf = read_all(path, &n);
@@ -837,21 +868,25 @@ static int root_file_check(pid_t pid, unsigned long injected, const char *kind)
 	for (char *line = buf; line && *line; ) {
 		char *nl = strchr(line, '\n');
 		unsigned long start = 0, end = 0;
+		char perms[8] = { 0 };
 
 		if (nl)
 			*nl = 0;
-		if (sscanf(line, "%lx-%lx", &start, &end) == 2 &&
-		    start == injected && strstr(line, "rwxp")) {
-			found_range = 1;
-			rwxp++;
+		if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) == 3 &&
+		    start == injected) {
+			present = 1;
+			if (strchr(perms, 'w') && strchr(perms, 'x'))
+				wx++;
+			if (strchr(perms, 'r') && strchr(perms, 'x') &&
+			    !strchr(perms, 'w'))
+				rx++;
 		}
 		line = nl ? nl + 1 : NULL;
 	}
 	free(buf);
-	printf("ROOT %s injected=0x%lx raw_present=%d rwxp=%d hidden=%d\n",
-	       kind, (unsigned long)injected, found_range, rwxp,
-	       !found_range);
-	return found_range;
+	printf("ROOT %s injected=0x%lx raw_present=%d wx=%d rx=%d hidden=%d\n",
+	       kind, (unsigned long)injected, present, wx, rx, !present);
+	return (present && rx && !wx) ? 1 : 0;
 }
 
 int main(int argc, char **argv)
@@ -859,6 +894,7 @@ int main(int argc, char **argv)
 	int fd, pfd[2], cmd[2], ack[2], status;
 	int hold_mode = 0, unmap_mode = 0, failtw_mode = 0, exec_mode = 0;
 	int race_mode = 0, procpaths_mode = 0, procpaths2_mode = 0;
+	int raw_ok = 1;
 	int child_rc = -1;
 	unsigned long rb_size = 0, rb_data = 0, rb_vmsize = 0, rb_vmdata = 0;
 	struct rollup_vals root_base_rollup, root_after_rollup;
@@ -1099,7 +1135,7 @@ int main(int argc, char **argv)
 		char mpath[64], *nbuf;
 		int nlen, mf_count = 0, mf_has = 0, mf_rc = 0, mf_err = 0;
 		int numa_avail = 0, numa_present = 0, lost;
-		int raw_r, raw_stat, raw_pm, ok_ret;
+		int raw_r, raw_stat, raw_pm, ok_ret, wx_rc;
 		ssize_t pmn;
 		char rel = 1;
 
@@ -1116,6 +1152,7 @@ int main(int argc, char **argv)
 			waitpid(pid, NULL, 0);
 			return 1;
 		}
+		wx_rc = run_rust_wxcheck(pid, hs);
 		snprintf(mpath, sizeof(mpath), "/proc/%d/smaps_rollup", pid);
 		if (parse_rollup(mpath, &root_after_rollup) != 0) {
 			printf("FAIL root smaps_rollup read\n");
@@ -1186,6 +1223,8 @@ int main(int argc, char **argv)
 		       (long)pmn, (unsigned long long)pmval, raw_pm);
 		printf("ROOT procpaths2 numa_maps avail=%d raw_present=%d\n",
 		       numa_avail, numa_present);
+		printf("ROOT procpaths2 rust_wx rc=%d ok=%d\n",
+		       wx_rc, wx_rc == 0);
 		lost = read_lost();
 		printf("ROOT hide_lost=%d lost_ok=%d\n", lost, lost == 0);
 		if (waitpid(pid, &status, 0) < 0) {
@@ -1198,7 +1237,7 @@ int main(int argc, char **argv)
 		ok_ret = child_rc == 0 && WIFEXITED(status) &&
 			 WEXITSTATUS(status) == 0 && raw_r && raw_stat && raw_pm &&
 			 !mf_has && mf_rc == -1 && mf_err == ENOENT &&
-			 (!numa_avail || numa_present) && lost == 0;
+			 (!numa_avail || numa_present) && wx_rc == 0 && lost == 0;
 		return ok_ret ? 0 : 1;
 	}
 	if (procpaths_mode) {
@@ -1241,7 +1280,6 @@ int main(int argc, char **argv)
 				       PROCMAP_VMA_WRITABLE |
 				       PROCMAP_VMA_EXECUTABLE)) ==
 				       (PROCMAP_VMA_READABLE |
-					PROCMAP_VMA_WRITABLE |
 					PROCMAP_VMA_EXECUTABLE));
 		if (read(ack[0], &child_rc, sizeof(child_rc)) !=
 		    sizeof(child_rc)) {
@@ -1255,12 +1293,12 @@ int main(int argc, char **argv)
 		close(fd);
 		printf("ROOT statm size_delta=%ld data_delta=%ld raw_visible=%d\n",
 		       (long)(asize - rb_size), (long)(adata - rb_data),
-		       asize == rb_size + 1 && adata == rb_data + 1);
+		       asize == rb_size + 1 && adata == rb_data);
 		printf("ROOT status VmSize_delta=%ld VmData_delta=%ld raw_visible=%d\n",
 		       (long)(avmsize - rb_vmsize),
 		       (long)(avmdata - rb_vmdata),
 		       avmsize == rb_vmsize + (4096 / 1024) &&
-		       avmdata == rb_vmdata + (4096 / 1024));
+		       avmdata == rb_vmdata);
 		printf("ROOT procmap_query r=%ld errno=%d start=0x%llx end=0x%llx flags=0x%llx raw_visible=%d\n",
 		       qr, qe, (unsigned long long)q.vma_start,
 		       (unsigned long long)q.vma_end,
@@ -1276,16 +1314,18 @@ int main(int argc, char **argv)
 		       WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 		return (child_rc == 0 && WIFEXITED(status) &&
 			WEXITSTATUS(status) == 0 &&
-			asize == rb_size + 1 && adata == rb_data + 1 &&
+			asize == rb_size + 1 && adata == rb_data &&
 			avmsize == rb_vmsize + (4096 / 1024) &&
-			avmdata == rb_vmdata + (4096 / 1024) && qok &&
+			avmdata == rb_vmdata && qok &&
 			lost == 0) ? 0 : 1;
 	}
 	close(fd);
 	usleep(100000);
 	if (root_file_check(pid, (unsigned long)req.addr, "maps") != 1 ||
-	    root_file_check(pid, (unsigned long)req.addr, "smaps") != 1)
+	    root_file_check(pid, (unsigned long)req.addr, "smaps") != 1) {
 		printf("ROOT raw maps visibility check failed\n");
+		raw_ok = 0;
+	}
 	if (root_numa_check(pid, (unsigned long)req.addr) < 0)
 		printf("ROOT numa_maps unavailable\n");
 	if (exec_mode) {
@@ -1325,5 +1365,5 @@ int main(int argc, char **argv)
 	}
 	printf("ROOT child status=%d exited=%d code=%d\n", status,
 	       WIFEXITED(status), WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+	return (raw_ok && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 }

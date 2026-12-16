@@ -101,6 +101,19 @@ static kthread_unuse_mm_fn kthread_unuse_mm_p;
 static LIST_HEAD(proto_maps);
 static DEFINE_SPINLOCK(proto_maps_lock);
 static DEFINE_MUTEX(proto_inject_lock);
+static bool proto_debug;
+module_param_named(debug, proto_debug, bool, 0644);
+MODULE_PARM_DESC(debug, "enable verbose info logs (default: off)");
+
+#define proto_info(fmt, ...) do { \
+	if (READ_ONCE(proto_debug)) \
+		pr_info(fmt, ##__VA_ARGS__); \
+} while (0)
+#define proto_dbg_warn(fmt, ...) do { \
+	if (READ_ONCE(proto_debug)) \
+		pr_warn(fmt, ##__VA_ARGS__); \
+} while (0)
+#ifdef TR1INJ_TESTING
 static bool proto_force_tw_fail;
 module_param_named(force_tw_fail, proto_force_tw_fail, bool, 0644);
 MODULE_PARM_DESC(force_tw_fail, "force task_work_add failure (test only)");
@@ -113,6 +126,7 @@ MODULE_PARM_DESC(lock_hold_ms, "hold mmap_write_lock delay (test only)");
 static unsigned int proto_post_unlock_delay_ms;
 module_param_named(post_unlock_delay_ms, proto_post_unlock_delay_ms, uint, 0644);
 MODULE_PARM_DESC(post_unlock_delay_ms, "delay before mmput (test only)");
+#endif /* TR1INJ_TESTING */
 static atomic_t proto_live_maps = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(proto_maps_wq);
 
@@ -137,6 +151,7 @@ struct proto_map {
 	refcount_t refs;
 	bool listed;
 	bool unmapped;
+	bool writable;
 	struct proto_work work;
 };
 
@@ -214,7 +229,7 @@ static void proto_spec_close(const struct vm_special_mapping *sm,
 		proto_map_put(m); /* work ref */
 	if (listed)
 		proto_map_put(m); /* list ref */
-	pr_info("tr1inj_proto: released pid=%u addr=0x%lx\n", pid, addr);
+	proto_info("tr1inj_proto: released pid=%u addr=0x%lx\n", pid, addr);
 }
 
 static int proto_spec_mremap(const struct vm_special_mapping *sm,
@@ -230,7 +245,7 @@ static bool proto_vma_is_hidden(const struct vm_area_struct *vma)
 	struct proto_map *m;
 	bool hidden = false;
 
-	if (!vma)
+	if (!vma || !atomic_read(&proto_live_maps))
 		return false;
 	spin_lock(&proto_maps_lock);
 	list_for_each_entry(m, &proto_maps, link) {
@@ -277,11 +292,27 @@ static unsigned int proto_hidden_pages(struct mm_struct *mm)
 	struct proto_map *m;
 	unsigned int pages = 0;
 
-	if (!mm)
+	if (!mm || !atomic_read(&proto_live_maps))
 		return 0;
 	spin_lock(&proto_maps_lock);
 	list_for_each_entry(m, &proto_maps, link) {
 		if (m->mm == mm)
+			pages++;
+	}
+	spin_unlock(&proto_maps_lock);
+	return pages;
+}
+
+static unsigned int proto_hidden_data_pages(struct mm_struct *mm)
+{
+	struct proto_map *m;
+	unsigned int pages = 0;
+
+	if (!mm || !atomic_read(&proto_live_maps))
+		return 0;
+	spin_lock(&proto_maps_lock);
+	list_for_each_entry(m, &proto_maps, link) {
+		if (m->mm == mm && m->writable)
 			pages++;
 	}
 	spin_unlock(&proto_maps_lock);
@@ -295,7 +326,10 @@ static int seq_show_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct vm_area_struct *vma = (struct vm_area_struct *)regs->regs[1];
 
 	d->hide = false;
-	if (vma && proto_vma_is_hidden(vma) && proto_reader_hides(m))
+	/* Fast path: root and low-UID readers never touch the hidden list. */
+	if (!m || !proto_reader_hides(m))
+		return 0;
+	if (vma && proto_vma_is_hidden(vma))
 		d->hide = true;
 	return 0;
 }
@@ -432,9 +466,11 @@ static int statm_gate_pre(struct kretprobe_instance *ri,
 	struct proto_statm_gate_data *d =
 		(struct proto_statm_gate_data *)ri->data;
 	struct seq_file *m = (struct seq_file *)regs->regs[0];
+	bool hide = proto_reader_hides(m);
 
 	d->prev = this_cpu_read(proto_statm_gate);
-	this_cpu_write(proto_statm_gate, proto_reader_hides(m));
+	if (hide != d->prev)
+		this_cpu_write(proto_statm_gate, hide);
 	return 0;
 }
 
@@ -451,6 +487,7 @@ static int statm_gate_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 struct proto_statm_data {
 	unsigned long *data_ptr;
 	unsigned int pages;
+	unsigned int data_pages;
 };
 
 static int task_statm_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -460,8 +497,11 @@ static int task_statm_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	d->data_ptr = (unsigned long *)regs->regs[3];
 	d->pages = 0;
-	if (this_cpu_read(proto_statm_gate))
+	d->data_pages = 0;
+	if (this_cpu_read(proto_statm_gate)) {
 		d->pages = proto_hidden_pages(mm);
+		d->data_pages = proto_hidden_data_pages(mm);
+	}
 	return 0;
 }
 
@@ -473,11 +513,12 @@ static int task_statm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		unsigned long size = regs->regs[0];
 
 		regs->regs[0] = size > d->pages ? size - d->pages : 0;
-		if (d->data_ptr) {
+		if (d->data_ptr && d->data_pages) {
 			unsigned long data = READ_ONCE(*d->data_ptr);
 
 			WRITE_ONCE(*d->data_ptr,
-				   data > d->pages ? data - d->pages : 0);
+				   data > d->data_pages ?
+				   data - d->data_pages : 0);
 		}
 	}
 	return 0;
@@ -537,6 +578,7 @@ struct proto_task_mem_data {
 	struct seq_file *m;
 	size_t start;
 	unsigned int pages;
+	unsigned int data_pages;
 };
 
 static int task_mem_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -549,8 +591,11 @@ static int task_mem_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 	d->m = m;
 	d->start = m ? m->count : 0;
 	d->pages = 0;
-	if (m && proto_reader_hides(m))
+	d->data_pages = 0;
+	if (m && proto_reader_hides(m)) {
 		d->pages = proto_hidden_pages(mm);
+		d->data_pages = proto_hidden_data_pages(mm);
+	}
 	return 0;
 }
 
@@ -558,16 +603,18 @@ static int task_mem_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct proto_task_mem_data *d =
 		(struct proto_task_mem_data *)ri->data;
-	unsigned long sub_kb;
+	unsigned long sub_kb, data_kb;
 
 	(void)regs;
 	if (!d->pages || !d->m || !d->m->buf || d->m->count < d->start)
 		return 0;
 	sub_kb = (unsigned long)d->pages << (PAGE_SHIFT - 10);
+	data_kb = (unsigned long)d->data_pages << (PAGE_SHIFT - 10);
 	proto_sub_field(d->m->buf, d->start, d->m->count, "VmSize:\t",
 			sub_kb);
-	proto_sub_field(d->m->buf, d->start, d->m->count, "VmData:\t",
-			sub_kb);
+	if (data_kb)
+		proto_sub_field(d->m->buf, d->start, d->m->count,
+				"VmData:\t", data_kb);
 	return 0;
 }
 
@@ -616,7 +663,7 @@ static unsigned int proto_pid_hidden_pages(unsigned long pid)
 	struct proto_map *m;
 	unsigned int pages = 0;
 
-	if (!pid)
+	if (!pid || !atomic_read(&proto_live_maps))
 		return 0;
 	spin_lock(&proto_maps_lock);
 	list_for_each_entry(m, &proto_maps, link) {
@@ -633,7 +680,7 @@ static bool proto_pid_hidden_range(unsigned long pid, unsigned long *start,
 	struct proto_map *m;
 	bool found = false;
 
-	if (!pid)
+	if (!pid || !atomic_read(&proto_live_maps))
 		return false;
 	spin_lock(&proto_maps_lock);
 	list_for_each_entry(m, &proto_maps, link) {
@@ -655,7 +702,7 @@ static bool proto_task_hidden_range(const struct task_struct *task,
 	struct proto_map *m;
 	bool found = false;
 
-	if (!task)
+	if (!task || !atomic_read(&proto_live_maps))
 		return false;
 	spin_lock(&proto_maps_lock);
 	list_for_each_entry(m, &proto_maps, link) {
@@ -1114,9 +1161,9 @@ static void proto_work_cb(struct callback_head *cb)
 		regs->regs[0] = w->user_data;
 		regs->pc = w->user_code;
 	} else {
-		pr_info("tr1inj_proto: work skipped pid=%u mm_changed=%d unmapped=%d\n",
-			m->pid, READ_ONCE(current->mm) != m->mm,
-			unmapped);
+		proto_info("tr1inj_proto: work skipped pid=%u mm_changed=%d unmapped=%d\n",
+			   m->pid, READ_ONCE(current->mm) != m->mm,
+			   unmapped);
 	}
 	proto_map_put(m); /* work ref */
 }
@@ -1187,6 +1234,8 @@ static long proto_inject_locked(struct tr1inj_req *req)
 		goto out_mm;
 	}
 	atomic_inc(&proto_live_maps);
+	/* Publish the non-zero count before the map can appear on the list. */
+	smp_mb__after_atomic();
 	refcount_set(&m->refs, 1);
 	m->task = task;
 	get_task_struct(task);
@@ -1218,8 +1267,10 @@ static long proto_inject_locked(struct tr1inj_req *req)
 	mmgrab(mm);
 	m->mm = mm;
 
+#ifdef TR1INJ_TESTING
 	if (proto_pre_lock_delay_ms)
 		msleep(proto_pre_lock_delay_ms);
+#endif
 	mmap_write_lock(mm);
 	/* Reject if an exec replaced or an exit detached target->mm. */
 	task_lock(task);
@@ -1227,14 +1278,16 @@ static long proto_inject_locked(struct tr1inj_req *req)
 	task_unlock(task);
 	if (stale) {
 		mmap_write_unlock(mm);
-		pr_info("tr1inj_proto: stale mm pid=%u\n", req->pid);
+		proto_info("tr1inj_proto: stale mm pid=%u\n", req->pid);
 		ret = -ESRCH;
 		proto_map_put(m);
 		m = NULL;
 		goto out_mm;
 	}
+#ifdef TR1INJ_TESTING
 	if (proto_lock_hold_ms)
 		msleep(proto_lock_hold_ms);
+#endif
 	addr = proto_find_free_addr(mm, PAGE_SIZE);
 	if (!addr) {
 		mmap_write_unlock(mm);
@@ -1243,11 +1296,25 @@ static long proto_inject_locked(struct tr1inj_req *req)
 		m = NULL;
 		goto out_mm;
 	}
-	vma = install_special_mapping_p(mm, addr, PAGE_SIZE,
-		VM_READ | VM_WRITE | VM_EXEC |
-		VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC |
-		VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY,
-		&m->spec);
+	/*
+	 * W^X: the stub page is filled above while it is only reachable
+	 * through the kernel linear map (writable, NX). The user mapping is
+	 * installed read+execute only, and VM_MAYWRITE stays clear so mprotect
+	 * cannot make it writable later. arm64 set_memory_ro()/set_memory_x()
+	 * are not exported and change_memory_common() rejects linear-map pages
+	 * (requires a vmalloc VM_ALLOC area), so there is nothing to flip after
+	 * the copy: the page is never mapped writable+executable at the same
+	 * time.
+	 */
+	{
+		const unsigned long vm_flags =
+			VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYEXEC |
+			VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY;
+
+		m->writable = !!(vm_flags & VM_WRITE);
+		vma = install_special_mapping_p(mm, addr, PAGE_SIZE,
+						vm_flags, &m->spec);
+	}
 	if (IS_ERR(vma)) {
 		ret = PTR_ERR(vma);
 		mmap_write_unlock(mm);
@@ -1268,9 +1335,11 @@ static long proto_inject_locked(struct tr1inj_req *req)
 	m->work.user_data = addr + DATA_OFF;
 	init_task_work(&m->work.cb, proto_work_cb);
 	proto_map_get(m); /* work ref */
+#ifdef TR1INJ_TESTING
 	if (proto_force_tw_fail)
 		ret = -ESRCH;
 	else
+#endif
 		ret = task_work_add(task, &m->work.cb, TWA_SIGNAL);
 	if (ret) {
 		int rb;
@@ -1292,11 +1361,13 @@ static long proto_inject_locked(struct tr1inj_req *req)
 	m = NULL;
 
 	req->addr = addr;
-	pr_info("tr1inj_proto: injected pid=%u addr=0x%lx marker=0x%llx magic=0x%llx\n",
-		req->pid, addr, req->marker_addr, req->magic);
+	proto_info("tr1inj_proto: injected pid=%u addr=0x%lx marker=0x%llx magic=0x%llx\n",
+		   req->pid, addr, req->marker_addr, req->magic);
 	ret = 0;
+#ifdef TR1INJ_TESTING
 	if (proto_post_unlock_delay_ms)
 		msleep(proto_post_unlock_delay_ms);
+#endif
 
 out_mm:
 	mmput(mm);
@@ -1393,29 +1464,30 @@ static int __init proto_init(void)
 	proto_numa_kp.kp.symbol_name = "show_numa_map";
 	ret = register_kretprobe(&proto_numa_kp);
 	if (ret) {
-		pr_warn("tr1inj_proto: show_numa_map unavailable: %d\n", ret);
+		proto_dbg_warn("tr1inj_proto: show_numa_map unavailable: %d\n",
+			       ret);
 	} else {
 		proto_numa_registered = true;
 	}
 
 	ret = register_kretprobe(&proto_procmap_kp);
 	if (ret) {
-		pr_warn("tr1inj_proto: procfs_procmap_ioctl unavailable: %d\n",
-			ret);
+		proto_dbg_warn("tr1inj_proto: procfs_procmap_ioctl unavailable: %d\n",
+			       ret);
 	} else {
 		proto_procmap_registered = true;
 		ret = register_kretprobe(&proto_query_kp);
 		if (!ret) {
 			proto_query_registered = true;
 		} else {
-			pr_warn("tr1inj_proto: query_matching_vma unavailable: %d, trying lock_next_vma\n",
-				ret);
+			proto_dbg_warn("tr1inj_proto: query_matching_vma unavailable: %d, trying lock_next_vma\n",
+				       ret);
 			ret = register_kretprobe(&proto_query_fallback_kp);
 			if (!ret) {
 				proto_query_fallback_registered = true;
 			} else {
-				pr_warn("tr1inj_proto: lock_next_vma unavailable: %d\n",
-					ret);
+				proto_dbg_warn("tr1inj_proto: lock_next_vma unavailable: %d\n",
+					       ret);
 				unregister_kretprobe(&proto_procmap_kp);
 				proto_procmap_registered = false;
 			}
@@ -1424,13 +1496,14 @@ static int __init proto_init(void)
 
 	ret = register_kretprobe(&proto_statm_gate_kp);
 	if (ret) {
-		pr_warn("tr1inj_proto: proc_pid_statm unavailable: %d\n", ret);
+		proto_dbg_warn("tr1inj_proto: proc_pid_statm unavailable: %d\n",
+			       ret);
 	} else {
 		proto_statm_gate_registered = true;
 		ret = register_kretprobe(&proto_statm_kp);
 		if (ret) {
-			pr_warn("tr1inj_proto: task_statm unavailable: %d\n",
-				ret);
+			proto_dbg_warn("tr1inj_proto: task_statm unavailable: %d\n",
+				       ret);
 			unregister_kretprobe(&proto_statm_gate_kp);
 			proto_statm_gate_registered = false;
 		} else {
@@ -1440,36 +1513,37 @@ static int __init proto_init(void)
 
 	ret = register_kretprobe(&proto_task_mem_kp);
 	if (ret) {
-		pr_warn("tr1inj_proto: task_mem unavailable: %d\n", ret);
+		proto_dbg_warn("tr1inj_proto: task_mem unavailable: %d\n", ret);
 	} else {
 		proto_task_mem_registered = true;
 	}
 
 	ret = register_kretprobe(&proto_rollup_kp);
 	if (ret) {
-		pr_warn("tr1inj_proto: show_smaps_rollup unavailable: %d\n",
-			ret);
+		proto_dbg_warn("tr1inj_proto: show_smaps_rollup unavailable: %d\n",
+			       ret);
 	} else {
 		proto_rollup_registered = true;
 	}
 
 	ret = register_kretprobe(&proto_stat_kp);
 	if (ret) {
-		pr_warn("tr1inj_proto: do_task_stat unavailable: %d\n", ret);
+		proto_dbg_warn("tr1inj_proto: do_task_stat unavailable: %d\n", ret);
 	} else {
 		proto_stat_registered = true;
 	}
 
 	ret = register_kprobe(&proto_fill_cache_kp);
 	if (ret) {
-		pr_warn("tr1inj_proto: proc_fill_cache unavailable: %d\n", ret);
+		proto_dbg_warn("tr1inj_proto: proc_fill_cache unavailable: %d\n",
+			       ret);
 	} else {
 		proto_fill_cache_registered = true;
 	}
 
 	ret = register_kprobe(&proto_pagemap_kp);
 	if (ret) {
-		pr_warn("tr1inj_proto: pagemap_read unavailable: %d\n", ret);
+		proto_dbg_warn("tr1inj_proto: pagemap_read unavailable: %d\n", ret);
 	} else {
 		proto_pagemap_registered = true;
 	}
@@ -1493,8 +1567,8 @@ static void __exit proto_exit(void)
 
 	/* Each live map pins the module, so no map may remain here. */
 	wait_event(proto_maps_wq, atomic_read(&proto_live_maps) == 0);
-	pr_info("tr1inj_proto: kretprobe missed=%u\n", missed);
-	pr_info("tr1inj_proto: unloaded\n");
+	proto_info("tr1inj_proto: kretprobe missed=%u\n", missed);
+	proto_info("tr1inj_proto: unloaded\n");
 }
 
 module_init(proto_init);

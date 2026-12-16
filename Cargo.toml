@@ -1,5 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["tr1hook"]
+members = ["tr1hook", "prototypes/task_work_inject/check"]
+
 # kernel_lkm is built by Kbuild against a Rust-enabled GKI kernel tree (KDIR).
 exclude = ["kernel_lkm"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+panic = "abort"
+codegen-units = 1
