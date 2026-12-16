@@ -20,3 +20,6 @@ __pycache__/
 
 # Local build logs
 *.log
+
+# Module build staging output
+/prototypes/task_work_inject/build/out/

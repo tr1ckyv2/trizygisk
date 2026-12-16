@@ -17,5 +17,9 @@ name = "tr1inj_check"
 path = "src/main.rs"
 
 [[bin]]
+name = "tr1inj_module_check"
+path = "src/bin/tr1inj_module_check.rs"
+
+[[bin]]
 name = "tr1inj_runner"
 path = "src/bin/tr1inj_runner.rs"
