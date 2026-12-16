@@ -35,6 +35,34 @@ struct child_info {
 
 static volatile uint64_t marker;
 
+static int write_param(const char *name, const char *val)
+{
+	char path[128];
+	int fd, len = (int)strlen(val);
+
+	snprintf(path, sizeof(path),
+		 "/sys/module/tr1inj_proto/parameters/%s", name);
+	fd = open(path, O_WRONLY);
+	if (fd < 0) {
+		printf("FAIL param %s open errno=%d\n", name, errno);
+		return -1;
+	}
+	if (write(fd, val, len) != len) {
+		printf("FAIL param %s write errno=%d\n", name, errno);
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+static void reset_race_params(void)
+{
+	write_param("pre_lock_delay_ms", "0");
+	write_param("lock_hold_ms", "0");
+	write_param("post_unlock_delay_ms", "0");
+}
+
 static void say(const char *fmt, ...)
 {
 	char buf[512];
@@ -253,6 +281,18 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 	}
 	close(info_fd);
 
+	if (exec_mode == 2) {
+		struct timespec ts = { .tv_sec = 0,
+				       .tv_nsec = 300 * 1000 * 1000 };
+		char *av[] = { "tr1inj_test", "--exec-child", NULL };
+
+		nanosleep(&ts, NULL);
+		say("CHILD race execing pid=%d\n", getpid());
+		execv("/tr1inj_test", av);
+		say("CHILD race exec failed errno=%d\n", errno);
+		return 8;
+	}
+
 	for (i = 0; i < 150; i++) {
 		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
 		nanosleep(&ts, NULL);
@@ -387,6 +427,7 @@ int main(int argc, char **argv)
 {
 	int fd, pfd[2], cmd[2], ack[2], status;
 	int hold_mode = 0, unmap_mode = 0, failtw_mode = 0, exec_mode = 0;
+	int race_mode = 0;
 	pid_t pid;
 	struct child_info info;
 	struct tr1inj_req req;
@@ -402,6 +443,10 @@ int main(int argc, char **argv)
 		hold_mode = 1;
 	if (argc > 1 && !strcmp(argv[1], "--exec"))
 		exec_mode = 1;
+	if (argc > 1 && !strcmp(argv[1], "--execrace-stale"))
+		race_mode = 1;
+	if (argc > 1 && !strcmp(argv[1], "--execrace-cb"))
+		race_mode = 2;
 	if (argc > 1 && !strcmp(argv[1], "--unmap"))
 		unmap_mode = 1;
 	if (argc > 1 && !strcmp(argv[1], "--failtw"))
@@ -424,6 +469,15 @@ int main(int argc, char **argv)
 		close(fd);
 		return 1;
 	}
+	if (race_mode) {
+		if (write_param("pre_lock_delay_ms",
+				race_mode == 1 ? "900" : "0") != 0 ||
+		    write_param("lock_hold_ms",
+				race_mode == 2 ? "900" : "0") != 0 ||
+		    write_param("post_unlock_delay_ms",
+				race_mode == 2 ? "900" : "0") != 0)
+			return 1;
+	}
 	if (pipe(pfd) != 0 || pipe(cmd) != 0 || pipe(ack) != 0) {
 		printf("FAIL pipe errno=%d\n", errno);
 		return 1;
@@ -438,8 +492,8 @@ int main(int argc, char **argv)
 		close(pfd[0]);
 		close(cmd[1]);
 		close(ack[0]);
-		_exit(child_main(pfd[1], hold_mode, unmap_mode, exec_mode,
-				 cmd[0], ack[1]));
+		_exit(child_main(pfd[1], hold_mode, unmap_mode,
+				 race_mode ? 2 : exec_mode, cmd[0], ack[1]));
 	}
 	close(pfd[1]);
 	close(cmd[0]);
@@ -482,6 +536,44 @@ int main(int argc, char **argv)
 	r = ioctl(fd, PROTO_IOC_INJECT, &req);
 	printf("ROOT ioctl r=%ld errno=%d injected=0x%llx\n", r, errno,
 	       (unsigned long long)req.addr);
+	if (race_mode == 1) {
+		char mpath[64];
+		int lines = -1, rwxp = -1;
+
+		close(fd);
+		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
+		maps_stats(mpath, &lines, &rwxp);
+		reset_race_params();
+		printf("ROOT execrace-stale r=%ld errno=%d rejected=%d maps_rwxp=%d\n",
+		       r, errno, r != 0 && errno == ESRCH, rwxp);
+		if (r == 0 || errno != ESRCH || rwxp != 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		printf("ROOT execrace-stale leaving pid=%d alive for rmmod\n",
+		       pid);
+		return 0;
+	}
+	if (race_mode == 2) {
+		char mpath[64];
+		int lines = -1, rwxp = -1;
+
+		close(fd);
+		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
+		maps_stats(mpath, &lines, &rwxp);
+		reset_race_params();
+		printf("ROOT execrace-cb r=%ld errno=%d injected=0x%llx maps_rwxp=%d\n",
+		       r, errno, (unsigned long long)req.addr, rwxp);
+		if (r != 0 || rwxp != 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		printf("ROOT execrace-cb leaving pid=%d alive for rmmod\n",
+		       pid);
+		return 0;
+	}
 	if (failtw_mode) {
 		char mpath[64];
 		int lines = -1, rwxp = -1;

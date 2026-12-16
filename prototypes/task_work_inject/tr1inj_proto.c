@@ -41,8 +41,8 @@
 #include <linux/refcount.h>
 #include <linux/wait.h>
 #include <linux/kthread.h>
-#include <linux/completion.h>
-#include <linux/numa.h>
+#include <linux/workqueue.h>
+#include <linux/delay.h>
 #include <asm/cacheflush.h>
 #include <asm/processor.h>
 
@@ -99,6 +99,15 @@ static DEFINE_MUTEX(proto_inject_lock);
 static bool proto_force_tw_fail;
 module_param_named(force_tw_fail, proto_force_tw_fail, bool, 0644);
 MODULE_PARM_DESC(force_tw_fail, "force task_work_add failure (test only)");
+static unsigned int proto_pre_lock_delay_ms;
+module_param_named(pre_lock_delay_ms, proto_pre_lock_delay_ms, uint, 0644);
+MODULE_PARM_DESC(pre_lock_delay_ms, "delay before mmap_write_lock (test only)");
+static unsigned int proto_lock_hold_ms;
+module_param_named(lock_hold_ms, proto_lock_hold_ms, uint, 0644);
+MODULE_PARM_DESC(lock_hold_ms, "hold mmap_write_lock delay (test only)");
+static unsigned int proto_post_unlock_delay_ms;
+module_param_named(post_unlock_delay_ms, proto_post_unlock_delay_ms, uint, 0644);
+MODULE_PARM_DESC(post_unlock_delay_ms, "delay before mmput (test only)");
 static atomic_t proto_live_maps = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(proto_maps_wq);
 
@@ -323,44 +332,37 @@ static unsigned long proto_find_free_addr(struct mm_struct *mm,
 }
 
 struct proto_rollback_ctx {
+	struct work_struct work;
 	struct mm_struct *mm;
 	unsigned long addr;
-	struct completion done;
 	int ret;
 };
 
 /*
  * Unmap our VMA from a foreign mm with mmap bookkeeping in the right mm.
- * do_munmap() updates current->mm, so run vm_munmap() in a kthread that
- * temporarily adopts the target mm.
+ * do_munmap() updates current->mm, so run vm_munmap() in a workqueue
+ * worker that temporarily adopts the target mm.
  */
-static int proto_rollback_thread(void *data)
+static void proto_rollback_work(struct work_struct *work)
 {
-	struct proto_rollback_ctx *ctx = data;
+	struct proto_rollback_ctx *ctx =
+		container_of(work, struct proto_rollback_ctx, work);
 
 	kthread_use_mm(ctx->mm);
 	ctx->ret = vm_munmap(ctx->addr, PAGE_SIZE);
 	kthread_unuse_mm_p(ctx->mm);
-	complete(&ctx->done);
-	return 0;
 }
 
 static int proto_rollback_map(struct mm_struct *mm, unsigned long addr)
 {
 	struct proto_rollback_ctx ctx;
-	struct task_struct *kt;
 
-	init_completion(&ctx.done);
 	ctx.mm = mm;
 	ctx.addr = addr;
 	ctx.ret = 0;
-	kt = kthread_create_on_node(proto_rollback_thread, &ctx,
-				    NUMA_NO_NODE, "tr1inj_rb");
-	if (IS_ERR(kt))
-		return PTR_ERR(kt);
-	wake_up_process(kt);
-	wait_for_completion(&ctx.done);
-	kthread_stop(kt);
+	INIT_WORK(&ctx.work, proto_rollback_work);
+	schedule_work(&ctx.work);
+	flush_work(&ctx.work);
 	return ctx.ret;
 }
 
@@ -387,6 +389,10 @@ static void proto_work_cb(struct callback_head *cb)
 
 		regs->regs[0] = w->user_data;
 		regs->pc = w->user_code;
+	} else {
+		pr_info("tr1inj_proto: work skipped pid=%u mm_changed=%d unmapped=%d\n",
+			m->pid, READ_ONCE(current->mm) != m->mm,
+			unmapped);
 	}
 	proto_map_put(m); /* work ref */
 }
@@ -488,6 +494,8 @@ static long proto_inject_locked(struct tr1inj_req *req)
 	mmgrab(mm);
 	m->mm = mm;
 
+	if (proto_pre_lock_delay_ms)
+		msleep(proto_pre_lock_delay_ms);
 	mmap_write_lock(mm);
 	/* Reject if an exec replaced or an exit detached target->mm. */
 	task_lock(task);
@@ -495,11 +503,14 @@ static long proto_inject_locked(struct tr1inj_req *req)
 	task_unlock(task);
 	if (stale) {
 		mmap_write_unlock(mm);
+		pr_info("tr1inj_proto: stale mm pid=%u\n", req->pid);
 		ret = -ESRCH;
 		proto_map_put(m);
 		m = NULL;
 		goto out_mm;
 	}
+	if (proto_lock_hold_ms)
+		msleep(proto_lock_hold_ms);
 	addr = proto_find_free_addr(mm, PAGE_SIZE);
 	if (!addr) {
 		mmap_write_unlock(mm);
@@ -560,6 +571,8 @@ static long proto_inject_locked(struct tr1inj_req *req)
 	pr_info("tr1inj_proto: injected pid=%u addr=0x%lx marker=0x%llx magic=0x%llx\n",
 		req->pid, addr, req->marker_addr, req->magic);
 	ret = 0;
+	if (proto_post_unlock_delay_ms)
+		msleep(proto_post_unlock_delay_ms);
 
 out_mm:
 	mmput(mm);
