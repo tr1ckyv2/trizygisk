@@ -2,7 +2,7 @@
 
 **English** | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [简体中文](README.zh-CN.md)
 
-`trizygisk` is a GKI policy and linker architecture written from scratch that does not use `zygote`/Zygisk injection. The kernel module stores the target, mount view, and binding state. The userspace `external_linker` process verifies the process identity, prepares the view root, and manages the binding token issued by the kernel.
+`trizygisk` is a GKI policy and linker architecture written from scratch that does not use `zygote`/Zygisk injection. The kernel module stores the target, mount view, and binding state. The userspace `Tr1Hook` process verifies the process identity, prepares the view root, and manages the binding token issued by the kernel.
 
 This project does not patch the files of another root/Zygisk module. The compatibility alignment with Kasumi Next is an independent implementation of the same defensive principles; it does not link to Kasumi Next binaries or to its private ABI.
 
@@ -88,17 +88,17 @@ These principles align with Kasumi Next style isolated-view design: a fixed priv
 
 **Scope limit:** Real mount namespace creation, bind mounts, `pivot_root`, and symbolic-link placement are not in this repository. `FixedViewStore` only prepares and verifies the fixed root directory. The layer that performs mounting must populate the view root according to this contract and then call `register_view` / the binding flow.
 
-## 4. Userspace linker
+## 4. Userspace broker: Tr1Hook
 
-`external_linker` consists of three layers:
+`Tr1Hook` consists of three layers:
 
 - `protocol.rs`: an exact mirror of the kernel ABI, `ioctl` numbers, path/label policy, and size tests.
-- `connector.rs`: `IoctlTransport`, `DeviceTransport`, typed `Bridge`, `/proc`-based `ProcfsProbe`, `FixedViewStore`, and high-level `ExternalLinker`.
+- `connector.rs`: `IoctlTransport`, `DeviceTransport`, typed `Bridge`, `/proc`-based `ProcfsProbe`, `FixedViewStore`, and high-level `Tr1Hook`.
 - `lib.rs`: error type, `errno` constants, and re-exports.
 
 ### Flow
 
-1. `ExternalLinker::open_device()` opens `/dev/gki_linker` and validates the `GET_ABI` response. The connection is rejected if the ABI version, magic number, limits, device name, `kasumi-next-v1` profile name, or capability mask do not match.
+1. `Tr1Hook::open_device()` opens `/dev/gki_linker` and validates the `GET_ABI` response. The connection is rejected if the ABI version, magic number, limits, device name, `kasumi-next-v1` profile name, or capability mask do not match.
 2. `register_view(view_id, generation)` prepares/inspects the fixed root and registers `(dev, ino, generation)` with the kernel.
 3. `register_target(pid, selector, view_id)` validates these fields:
    - `/proc/<pid>/stat` field 22: `start_time` (process identity against PID reuse),
@@ -113,10 +113,10 @@ These principles align with Kasumi Next style isolated-view design: a fixed priv
 ### Example use
 
 ```rust
-use external_linker::{AppSelector, ExternalLinker};
+use tr1hook::{AppSelector, Tr1Hook};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut linker = ExternalLinker::open_device()?;
+    let mut linker = Tr1Hook::open_device()?;
 
     linker.register_view(7, 1)?;
     let selector = AppSelector::new("com.example.app", 10_123)?;
@@ -132,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ExternalLinker<T, P, V>` accepts pluggable components for transport, process probe, and view store. Unit tests run the full lifecycle with a fake kernel, probe, and view store without a real `/proc` or `/dev`.
+`Tr1Hook<T, P, V>` accepts pluggable components for transport, process probe, and view store. Unit tests run the full lifecycle with a fake kernel, probe, and view store without a real `/proc` or `/dev`.
 
 ## 5. Trust boundary
 
@@ -180,7 +180,7 @@ To run the check as a warning only, use `KMI_WHITELIST_WARN_ONLY=1`. If the whit
 
 ### Device smoke test example
 
-`external_linker/examples/device_smoke.rs` runs a 7-step lifecycle over the real `/dev/gki_linker`: ABI read, view registration, target registration, binding, lookup verification, unbind twice, target detach, and view removal. The target process must have an application UID (`>= 10000`) and the first argument of `/proc/<pid>/cmdline` must be in package name form (`com.example.app` or `com.example.app:process`).
+`tr1hook/examples/device_smoke.rs` runs a 7-step lifecycle over the real `/dev/gki_linker`: ABI read, view registration, target registration, binding, lookup verification, unbind twice, target detach, and view removal. The target process must have an application UID (`>= 10000`) and the first argument of `/proc/<pid>/cmdline` must be in package name form (`com.example.app` or `com.example.app:process`).
 
 ```sh
 # Static musl example (with the Android NDK linker or a compatible aarch64 linker):
@@ -197,8 +197,8 @@ On error, the example calls `shutdown(true)` to clean up kernel state left by th
 ### Userspace
 
 ```sh
-cargo test -p external_linker
-cargo check --target aarch64-linux-android -p external_linker
+cargo test -p tr1hook
+cargo check --target aarch64-linux-android -p tr1hook
 ```
 
 To produce a real binary for `aarch64-linux-android`, configure an Android NDK linker (for example `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`); `cargo check` and the static musl `device_smoke` build were performed in this repository.
@@ -215,7 +215,7 @@ To produce a real binary for `aarch64-linux-android`, configure an Android NDK l
 
 - `cargo test --workspace`: **14 tests passed, 0 failed**.
 - `cargo check --workspace --examples`: **passed**.
-- `cargo check --target aarch64-linux-android -p external_linker`: **passed**.
+- `cargo check --target aarch64-linux-android -p tr1hook`: **passed**.
 - The `device_smoke` static `aarch64-unknown-linux-musl` example **built** (686K, static ELF).
 - `kernel_lkm.ko` **built** with the real `android16-6.12` GKI KDIR (501K, `modinfo` vermagic: `6.12.97-android16-7-g68cbc68b62af-ab17208047-4k SMP preempt mod_unload modversions aarch64`; modpost resolved all symbols).
 - The KMI whitelist check **reports 14 of 26 imported symbols** outside the whitelist for this module (Rust `kernel`/`core` symbols plus `_copy_from_user`/`_copy_to_user`); this matches the `Protected symbol` rejection on stock GKI.

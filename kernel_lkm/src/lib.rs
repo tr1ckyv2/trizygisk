@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! `kernel_lkm`: policy and coordination core for the external linker.
+//! `kernel_lkm`: policy and coordination core for the Tr1Hook userspace broker.
 //!
 //! The module owns target, mount-view and binding state in kernel memory.
 //! It validates the fixed mount-view root policy and exposes a small private

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! End-to-end smoke test for `external_linker` on a device.
+//! End-to-end smoke test for Tr1Hook on a device.
 //!
 //! Run as root on a device where `kernel_lkm.ko` is loaded and an app
 //! process is available as a test target. The target process must run with
@@ -23,8 +23,8 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use external_linker::{
-    AppSelector, DeviceTransport, ExternalLinker, FixedViewStore, LinkerError, ProcfsProbe, errno,
+use tr1hook::{
+    AppSelector, DeviceTransport, FixedViewStore, LinkerError, ProcfsProbe, Tr1Hook, errno,
 };
 
 const DEFAULT_VIEW_ID: u64 = 7;
@@ -144,7 +144,7 @@ fn read_app_label(pid: u32) -> Result<String, String> {
 }
 
 fn run_lifecycle(
-    linker: &mut ExternalLinker<DeviceTransport>,
+    linker: &mut Tr1Hook<DeviceTransport>,
     options: &Options,
     selector: &AppSelector,
 ) -> Result<(), LinkerError> {
@@ -261,7 +261,7 @@ fn main() -> ExitCode {
 
     // The default concrete types are pinned here so the lifecycle function
     // stays small and the binary uses the real ioctl, procfs and view store.
-    let mut linker = match ExternalLinker::<_, ProcfsProbe, FixedViewStore>::open_device() {
+    let mut linker = match Tr1Hook::<_, ProcfsProbe, FixedViewStore>::open_device() {
         Ok(linker) => linker,
         Err(err) => {
             eprintln!("error: open /dev/gki_linker: {err}");

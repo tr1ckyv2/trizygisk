@@ -2,7 +2,7 @@
 
 [English](README.md) | **Türkçe** | [Русский](README.ru.md) | [简体中文](README.zh-CN.md)
 
-`trizygisk`, sıfırdan yazılmış, `zygote`/Zygisk enjeksiyonu kullanmayan bir GKI politika ve bağlayıcı mimarisidir. Çekirdek modülü hedef, mount görünümü (view) ve bağlama durumunu tutar. Kullanıcı alanındaki `external_linker` süreç kimliğini doğrular, görünüm kökünü hazırlar ve çekirdeğin verdiği bağlama jetonunu yönetir.
+`trizygisk`, sıfırdan yazılmış, `zygote`/Zygisk enjeksiyonu kullanmayan bir GKI politika ve bağlayıcı mimarisidir. Çekirdek modülü hedef, mount görünümü (view) ve bağlama durumunu tutar. Kullanıcı alanındaki `Tr1Hook` süreç kimliğini doğrular, görünüm kökünü hazırlar ve çekirdeğin verdiği bağlama jetonunu yönetir.
 
 Bu proje başka bir root/Zygisk modülünün dosyalarına yama yapmaz. Kasumi Next ile kurulan uyum, aynı savunmacı ilkelerin bağımsız bir uygulamasıdır; Kasumi Next'in ikilileriyle veya özel ABI'siyle bağlantı kurmaz.
 
@@ -88,17 +88,17 @@ Bu ilkeler Kasumi Next tarzı izole görünüm kurgusuyla uyumludur: sabit özel
 
 **Kapsam sınırı:** Gerçek mount namespace oluşturma, bind mount, `pivot_root` ve sembolik bağlantı yerleştirme işlemleri bu depoda yoktur. `FixedViewStore` yalnızca sabit kök dizinini hazırlar ve doğrular. Mount işlemini yapan katman, görünüm kökünü bu sözleşmeye göre doldurmalı ve ardından `register_view` / bağlama akışını çağırmalıdır.
 
-## 4. Kullanıcı alanı bağlayıcısı
+## 4. Kullanıcı alanı aracısı: Tr1Hook
 
-`external_linker` üç katmandan oluşur:
+`Tr1Hook` üç katmandan oluşur:
 
 - `protocol.rs`: çekirdek ABI'sinin birebir aynası, `ioctl` numaraları, yol/etiket politikası ve boyut testleri.
-- `connector.rs`: `IoctlTransport`, `DeviceTransport`, tipli `Bridge`, `/proc` tabanlı `ProcfsProbe`, `FixedViewStore` ve yüksek seviyeli `ExternalLinker`.
+- `connector.rs`: `IoctlTransport`, `DeviceTransport`, tipli `Bridge`, `/proc` tabanlı `ProcfsProbe`, `FixedViewStore` ve yüksek seviyeli `Tr1Hook`.
 - `lib.rs`: hata türü, `errno` sabitleri ve dışa aktarımlar.
 
 ### Akış
 
-1. `ExternalLinker::open_device()` `/dev/gki_linker` düğümünü açar ve `GET_ABI` yanıtını doğrular. ABI sürümü, sihirli numara, sınırlar, cihaz adı, `kasumi-next-v1` profil adı ve yetenek maskesi eşleşmezse bağlantı reddedilir.
+1. `Tr1Hook::open_device()` `/dev/gki_linker` düğümünü açar ve `GET_ABI` yanıtını doğrular. ABI sürümü, sihirli numara, sınırlar, cihaz adı, `kasumi-next-v1` profil adı ve yetenek maskesi eşleşmezse bağlantı reddedilir.
 2. `register_view(view_id, generation)` sabit kökü hazırlar/inceler ve `(dev, ino, generation)` bilgisini çekirdeğe kaydeder.
 3. `register_target(pid, selector, view_id)` şu alanları doğrular:
    - `/proc/<pid>/stat` alan 22: `start_time` (PID yeniden kullanımına karşı süreç kimliği),
@@ -113,10 +113,10 @@ Bu ilkeler Kasumi Next tarzı izole görünüm kurgusuyla uyumludur: sabit özel
 ### Örnek kullanım
 
 ```rust
-use external_linker::{AppSelector, ExternalLinker};
+use tr1hook::{AppSelector, Tr1Hook};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut linker = ExternalLinker::open_device()?;
+    let mut linker = Tr1Hook::open_device()?;
 
     linker.register_view(7, 1)?;
     let selector = AppSelector::new("com.example.app", 10_123)?;
@@ -132,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ExternalLinker<T, P, V>` taşıma, süreç probu ve görünüm deposu için takılabilir bileşenler alır. Birim testleri gerçek `/proc` veya `/dev` olmadan sahte çekirdek, prob ve görünüm deposuyla tüm yaşam döngüsünü çalıştırır.
+`Tr1Hook<T, P, V>` taşıma, süreç probu ve görünüm deposu için takılabilir bileşenler alır. Birim testleri gerçek `/proc` veya `/dev` olmadan sahte çekirdek, prob ve görünüm deposuyla tüm yaşam döngüsünü çalıştırır.
 
 ## 5. Güven sınırı
 
@@ -180,7 +180,7 @@ Denetimi yalnızca uyarı olarak çalıştırmak için `KMI_WHITELIST_WARN_ONLY=
 
 ### Cihaz duman testi örneği
 
-`external_linker/examples/device_smoke.rs` gerçek `/dev/gki_linker` üzerinden 7 adımlı yaşam döngüsünü çalıştırır: ABI okuma, görünüm kaydı, hedef kaydı, bağlama, lookup doğrulaması, iki kez unbind, hedef ayırma ve görünüm kaldırma. Hedef süreç uygulama UID'sinde (`>= 10000`) olmalı ve `/proc/<pid>/cmdline` ilk argümanı paket adı (`com.example.app` veya `com.example.app:process`) biçiminde olmalıdır.
+`tr1hook/examples/device_smoke.rs` gerçek `/dev/gki_linker` üzerinden 7 adımlı yaşam döngüsünü çalıştırır: ABI okuma, görünüm kaydı, hedef kaydı, bağlama, lookup doğrulaması, iki kez unbind, hedef ayırma ve görünüm kaldırma. Hedef süreç uygulama UID'sinde (`>= 10000`) olmalı ve `/proc/<pid>/cmdline` ilk argümanı paket adı (`com.example.app` veya `com.example.app:process`) biçiminde olmalıdır.
 
 ```sh
 # Statik musl örneği (Android NDK bağlayıcısı veya uyumlu bir aarch64 linker ile):
@@ -197,8 +197,8 @@ Hata durumunda örnek `shutdown(true)` çağırarak bu çalışmadan kalan çeki
 ### Kullanıcı alanı
 
 ```sh
-cargo test -p external_linker
-cargo check --target aarch64-linux-android -p external_linker
+cargo test -p tr1hook
+cargo check --target aarch64-linux-android -p tr1hook
 ```
 
 `aarch64-linux-android` için gerçek bir ikili üretmek isterseniz Android NDK bağlayıcısını (ör. `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`) ayarlayın; bu depoda `cargo check` ve statik musl `device_smoke` derlemesi yapılmıştır.
@@ -215,7 +215,7 @@ cargo check --target aarch64-linux-android -p external_linker
 
 - `cargo test --workspace`: **14 test geçti, 0 başarısız**.
 - `cargo check --workspace --examples`: **başarılı**.
-- `cargo check --target aarch64-linux-android -p external_linker`: **başarılı**.
+- `cargo check --target aarch64-linux-android -p tr1hook`: **başarılı**.
 - `device_smoke` statik `aarch64-unknown-linux-musl` örneği **derlendi** (686K, statik ELF).
 - `kernel_lkm.ko` gerçek `android16-6.12` GKI KDIR'ı ile **derlendi** (501K, `modinfo` vermagic: `6.12.97-android16-7-g68cbc68b62af-ab17208047-4k SMP preempt mod_unload modversions aarch64`; modpost tüm sembolleri çözdü).
 - KMI whitelist denetimi bu modül için **26 içe aktarılan sembolden 14'ünü** whitelist dışında raporlar (Rust `kernel`/`core` sembolleri ile `_copy_from_user`/`_copy_to_user`); bu, stok GKI'deki `Protected symbol` reddiyle eşleşir.

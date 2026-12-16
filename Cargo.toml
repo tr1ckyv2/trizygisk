@@ -1,5 +1,5 @@
 [workspace]
 resolver = "3"
-members = ["external_linker"]
+members = ["tr1hook"]
 # kernel_lkm is built by Kbuild against a Rust-enabled GKI kernel tree (KDIR).
 exclude = ["kernel_lkm"]

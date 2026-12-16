@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Ioctl transport, process/view probes and the high-level external linker.
+//! Ioctl transport, process/view probes and the high-level Tr1Hook broker.
 //!
 //! `Bridge` is the byte-level client for the private ioctl ABI.
-//! `ExternalLinker` adds `/proc` identity checks, canonical view-root
+//! `Tr1Hook` adds `/proc` identity checks, canonical view-root
 //! checks, generation handling and safe cleanup of stale state.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -545,8 +545,8 @@ pub struct TargetStatus {
     pub binding: Option<Binding>,
 }
 
-/// High-level external linker / broker.
-pub struct ExternalLinker<T, P = ProcfsProbe, V = FixedViewStore>
+/// High-level Tr1Hook broker.
+pub struct Tr1Hook<T, P = ProcfsProbe, V = FixedViewStore>
 where
     T: IoctlTransport,
     P: ProcessProbe,
@@ -560,7 +560,7 @@ where
     targets: BTreeMap<(u32, u64), TargetRegistration>,
 }
 
-impl ExternalLinker<DeviceTransport, ProcfsProbe, FixedViewStore> {
+impl Tr1Hook<DeviceTransport, ProcfsProbe, FixedViewStore> {
     /// Opens `/dev/gki_linker` and verifies the kernel ABI.
     pub fn open_device() -> Result<Self, LinkerError> {
         let transport = DeviceTransport::open(DEFAULT_DEVICE_PATH)?;
@@ -568,7 +568,7 @@ impl ExternalLinker<DeviceTransport, ProcfsProbe, FixedViewStore> {
     }
 }
 
-impl<T, P, V> ExternalLinker<T, P, V>
+impl<T, P, V> Tr1Hook<T, P, V>
 where
     T: IoctlTransport,
     P: ProcessProbe,
@@ -1442,7 +1442,7 @@ mod tests {
         }
     }
 
-    type TestLinker = ExternalLinker<SharedKernel, SharedProbe, FakeViews>;
+    type TestLinker = Tr1Hook<SharedKernel, SharedProbe, FakeViews>;
 
     struct Harness {
         linker: TestLinker,
@@ -1462,7 +1462,7 @@ mod tests {
             })));
             let views = Arc::new(Mutex::new(BTreeMap::new()));
 
-            let linker = ExternalLinker::new(
+            let linker = Tr1Hook::new(
                 SharedKernel(kernel.clone()),
                 SharedProbe(process.clone()),
                 FakeViews(views.clone()),
@@ -1621,7 +1621,7 @@ mod tests {
         let views = Arc::new(Mutex::new(BTreeMap::new()));
 
         let result =
-            ExternalLinker::new(SharedKernel(kernel), SharedProbe(process), FakeViews(views));
+            Tr1Hook::new(SharedKernel(kernel), SharedProbe(process), FakeViews(views));
         assert!(matches!(result, Err(LinkerError::Protocol(_))));
     }
 

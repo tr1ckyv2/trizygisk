@@ -2,7 +2,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md) | **Русский** | [简体中文](README.zh-CN.md)
 
-`trizygisk` — написанная с нуля архитектура политик и связывания для GKI, которая не использует инъекцию через `zygote`/Zygisk. Модуль ядра хранит целевой процесс, представление mount (view) и состояние привязки. Пользовательский процесс `external_linker` проверяет идентичность процесса, подготавливает корень представления и управляет токеном привязки, выданным ядром.
+`trizygisk` — написанная с нуля архитектура политик и связывания для GKI, которая не использует инъекцию через `zygote`/Zygisk. Модуль ядра хранит целевой процесс, представление mount (view) и состояние привязки. Пользовательский процесс `Tr1Hook` проверяет идентичность процесса, подготавливает корень представления и управляет токеном привязки, выданным ядром.
 
 Проект не патчит файлы другого root/Zygisk-модуля. Совместимость с Kasumi Next — это независимая реализация тех же защитных принципов; проект не связывается с бинарниками Kasumi Next и не использует его закрытый ABI.
 
@@ -88,17 +88,17 @@ Kbuild проверяет два условия в файле `Kbuild`:
 
 **Граница области:** Создание реального mount namespace, bind mount, `pivot_root` и размещение символических ссылок в этом репозитории отсутствуют. `FixedViewStore` только подготавливает и проверяет фиксированный корневой каталог. Слой, выполняющий монтирование, должен наполнить корень представления по этому контракту, а затем вызвать `register_view` / поток привязки.
 
-## 4. Пользовательский линкер
+## 4. Пользовательский брокер: Tr1Hook
 
-`external_linker` состоит из трёх слоёв:
+`Tr1Hook` состоит из трёх слоёв:
 
 - `protocol.rs`: точное зеркало ABI ядра, номера `ioctl`, политика путей/меток и тесты размеров.
-- `connector.rs`: `IoctlTransport`, `DeviceTransport`, типизированный `Bridge`, `ProcfsProbe` на основе `/proc`, `FixedViewStore` и высокоуровневый `ExternalLinker`.
+- `connector.rs`: `IoctlTransport`, `DeviceTransport`, типизированный `Bridge`, `ProcfsProbe` на основе `/proc`, `FixedViewStore` и высокоуровневый `Tr1Hook`.
 - `lib.rs`: тип ошибки, константы `errno` и реэкспорты.
 
 ### Поток
 
-1. `ExternalLinker::open_device()` открывает `/dev/gki_linker` и проверяет ответ `GET_ABI`. Соединение отклоняется, если не совпадают версия ABI, магическое число, лимиты, имя устройства, имя профиля `kasumi-next-v1` или маска возможностей.
+1. `Tr1Hook::open_device()` открывает `/dev/gki_linker` и проверяет ответ `GET_ABI`. Соединение отклоняется, если не совпадают версия ABI, магическое число, лимиты, имя устройства, имя профиля `kasumi-next-v1` или маска возможностей.
 2. `register_view(view_id, generation)` подготавливает/проверяет фиксированный корень и регистрирует `(dev, ino, generation)` в ядре.
 3. `register_target(pid, selector, view_id)` проверяет следующие поля:
    - поле 22 в `/proc/<pid>/stat`: `start_time` (идентичность процесса против повторного использования PID),
@@ -113,10 +113,10 @@ Kbuild проверяет два условия в файле `Kbuild`:
 ### Пример использования
 
 ```rust
-use external_linker::{AppSelector, ExternalLinker};
+use tr1hook::{AppSelector, Tr1Hook};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut linker = ExternalLinker::open_device()?;
+    let mut linker = Tr1Hook::open_device()?;
 
     linker.register_view(7, 1)?;
     let selector = AppSelector::new("com.example.app", 10_123)?;
@@ -132,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ExternalLinker<T, P, V>` принимает подключаемые компоненты для транспорта, проверки процесса и хранилища представлений. Модульные тесты выполняют полный жизненный цикл с фиктивными ядром, проверкой процесса и хранилищем представлений без реальных `/proc` или `/dev`.
+`Tr1Hook<T, P, V>` принимает подключаемые компоненты для транспорта, проверки процесса и хранилища представлений. Модульные тесты выполняют полный жизненный цикл с фиктивными ядром, проверкой процесса и хранилищем представлений без реальных `/proc` или `/dev`.
 
 ## 5. Граница доверия
 
@@ -180,7 +180,7 @@ kernel_lkm: an unsigned external module cannot import these symbols on stock GKI
 
 ### Пример дымового теста на устройстве
 
-`external_linker/examples/device_smoke.rs` выполняет 7-шаговый жизненный цикл через реальный `/dev/gki_linker`: чтение ABI, регистрация представления, регистрация цели, привязка, проверка lookup, двойной unbind, отсоединение цели и удаление представления. Целевой процесс должен иметь UID приложения (`>= 10000`), а первый аргумент `/proc/<pid>/cmdline` должен иметь форму имени пакета (`com.example.app` или `com.example.app:process`).
+`tr1hook/examples/device_smoke.rs` выполняет 7-шаговый жизненный цикл через реальный `/dev/gki_linker`: чтение ABI, регистрация представления, регистрация цели, привязка, проверка lookup, двойной unbind, отсоединение цели и удаление представления. Целевой процесс должен иметь UID приложения (`>= 10000`), а первый аргумент `/proc/<pid>/cmdline` должен иметь форму имени пакета (`com.example.app` или `com.example.app:process`).
 
 ```sh
 # Статический пример для musl (с линкером Android NDK или совместимым линкером aarch64):
@@ -197,8 +197,8 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-ld \
 ### Пользовательское пространство
 
 ```sh
-cargo test -p external_linker
-cargo check --target aarch64-linux-android -p external_linker
+cargo test -p tr1hook
+cargo check --target aarch64-linux-android -p tr1hook
 ```
 
 Чтобы создать реальный бинарник для `aarch64-linux-android`, настройте линкер Android NDK (например, `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`); в этом репозитории были выполнены `cargo check` и сборка статического musl-примера `device_smoke`.
@@ -215,7 +215,7 @@ cargo check --target aarch64-linux-android -p external_linker
 
 - `cargo test --workspace`: **14 тестов пройдено, 0 провалено**.
 - `cargo check --workspace --examples`: **успешно**.
-- `cargo check --target aarch64-linux-android -p external_linker`: **успешно**.
+- `cargo check --target aarch64-linux-android -p tr1hook`: **успешно**.
 - Статический пример `device_smoke` для `aarch64-unknown-linux-musl` **собран** (686K, статический ELF).
 - `kernel_lkm.ko` **собран** с реальным `android16-6.12` GKI KDIR (501K, vermagic из `modinfo`: `6.12.97-android16-7-g68cbc68b62af-ab17208047-4k SMP preempt mod_unload modversions aarch64`; modpost разрешил все символы).
 - Проверка KMI whitelist **сообщает о 14 из 26 импортируемых символов** вне whitelist для этого модуля (символы Rust `kernel`/`core`, а также `_copy_from_user`/`_copy_to_user`); это совпадает с отказом `Protected symbol` в стоковом GKI.

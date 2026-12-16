@@ -3,7 +3,7 @@
 //! Kernel policy state and private `ioctl` bridge.
 //!
 //! The ABI structs in this file are mirrored byte-for-byte in
-//! `external_linker/src/protocol.rs`. All payloads are fixed-size C layouts
+//! `tr1hook/src/protocol.rs`. All payloads are fixed-size C layouts
 //! without implicit padding. The ioctl magic is private to `/dev/gki_linker`.
 
 use core::mem::size_of;
@@ -39,7 +39,7 @@ const CAPABILITIES: u64 = CAP_VIEWS | CAP_TARGETS | CAP_BIND | CAP_FORCE_CLEANUP
 const VIEW_KEY_FLAG_FORCE: u32 = 1;
 
 // -------------------------------------------------------------------------
-// Mirror ABI: keep in sync with `external_linker/src/protocol.rs`.
+// Mirror ABI: keep in sync with `tr1hook/src/protocol.rs`.
 // -------------------------------------------------------------------------
 
 /// Reply to `GKI_LINKER_GET_ABI`.

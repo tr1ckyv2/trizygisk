@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Userspace `External Linker / Broker` for trizygisk.
+//! Tr1Hook: userspace broker for trizygisk.
 //!
 //! The broker talks to `/dev/gki_linker`, supplied by `kernel_lkm`. It owns
 //! the userspace half of the contract:
@@ -23,9 +23,9 @@ pub mod connector;
 pub mod protocol;
 
 pub use connector::{
-    AppSelector, Binding, Bridge, DEFAULT_DEVICE_PATH, DeviceTransport, ExternalLinker,
-    FixedViewStore, IoctlTransport, ProcessIdentity, ProcessProbe, ProcfsProbe, TargetRegistration,
-    TargetStatus, ViewRegistration, ViewRoot, ViewStore,
+    AppSelector, Binding, Bridge, DEFAULT_DEVICE_PATH, DeviceTransport, FixedViewStore,
+    IoctlTransport, ProcessIdentity, ProcessProbe, ProcfsProbe, TargetRegistration, TargetStatus,
+    Tr1Hook, ViewRegistration, ViewRoot, ViewStore,
 };
 
 /// Linux errno values used by the private bridge ABI.
@@ -41,7 +41,7 @@ pub mod errno {
     pub const ENOSPC: i32 = 28;
 }
 
-/// Errors returned by the external linker.
+/// Errors returned by the Tr1Hook broker.
 #[derive(Debug)]
 pub enum LinkerError {
     /// A local operating-system call failed.

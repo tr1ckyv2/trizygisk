@@ -2,7 +2,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | **简体中文**
 
-`trizygisk` 是一个从零编写的 GKI 策略与绑定架构，不使用 `zygote`/Zygisk 注入。内核模块保存目标、挂载视图（view）和绑定状态。用户空间的 `external_linker` 进程验证进程身份、准备视图根目录，并管理内核签发的绑定令牌。
+`trizygisk` 是一个从零编写的 GKI 策略与绑定架构，不使用 `zygote`/Zygisk 注入。内核模块保存目标、挂载视图（view）和绑定状态。用户空间的 `Tr1Hook` 进程验证进程身份、准备视图根目录，并管理内核签发的绑定令牌。
 
 本项目不会对其他 root/Zygisk 模块的文件打补丁。与 Kasumi Next 的兼容设计是相同防御原则的独立实现；它不链接 Kasumi Next 的二进制文件，也不使用其私有 ABI。
 
@@ -88,17 +88,17 @@ Kbuild 在 `Kbuild` 文件中强制实施两个条件：
 
 **范围限制：** 本仓库不包含实际创建 mount namespace、bind mount、`pivot_root` 和符号链接放置。`FixedViewStore` 只准备并验证固定根目录。执行挂载的层必须按该契约填充视图根，然后调用 `register_view` / 绑定流程。
 
-## 4. 用户空间链接器
+## 4. 用户空间代理：Tr1Hook
 
-`external_linker` 由三层组成：
+`Tr1Hook` 由三层组成：
 
 - `protocol.rs`：内核 ABI 的精确镜像、`ioctl` 编号、路径/标签策略和大小测试。
-- `connector.rs`：`IoctlTransport`、`DeviceTransport`、类型化 `Bridge`、基于 `/proc` 的 `ProcfsProbe`、`FixedViewStore` 和高级 `ExternalLinker`。
+- `connector.rs`：`IoctlTransport`、`DeviceTransport`、类型化 `Bridge`、基于 `/proc` 的 `ProcfsProbe`、`FixedViewStore` 和高级 `Tr1Hook`。
 - `lib.rs`：错误类型、`errno` 常量和重新导出。
 
 ### 流程
 
-1. `ExternalLinker::open_device()` 打开 `/dev/gki_linker` 并验证 `GET_ABI` 响应。如果 ABI 版本、魔法数、限制、设备名、`kasumi-next-v1` 配置文件名或能力掩码不匹配，则拒绝连接。
+1. `Tr1Hook::open_device()` 打开 `/dev/gki_linker` 并验证 `GET_ABI` 响应。如果 ABI 版本、魔法数、限制、设备名、`kasumi-next-v1` 配置文件名或能力掩码不匹配，则拒绝连接。
 2. `register_view(view_id, generation)` 准备/检查固定根，并将 `(dev, ino, generation)` 注册到内核。
 3. `register_target(pid, selector, view_id)` 验证以下字段：
    - `/proc/<pid>/stat` 字段 22：`start_time`（用于防止 PID 重用的进程身份），
@@ -113,10 +113,10 @@ Kbuild 在 `Kbuild` 文件中强制实施两个条件：
 ### 使用示例
 
 ```rust
-use external_linker::{AppSelector, ExternalLinker};
+use tr1hook::{AppSelector, Tr1Hook};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut linker = ExternalLinker::open_device()?;
+    let mut linker = Tr1Hook::open_device()?;
 
     linker.register_view(7, 1)?;
     let selector = AppSelector::new("com.example.app", 10_123)?;
@@ -132,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ExternalLinker<T, P, V>` 接受可插拔的传输、进程探测和视图存储组件。单元测试使用模拟内核、探测和视图存储运行完整生命周期，不需要真实的 `/proc` 或 `/dev`。
+`Tr1Hook<T, P, V>` 接受可插拔的传输、进程探测和视图存储组件。单元测试使用模拟内核、探测和视图存储运行完整生命周期，不需要真实的 `/proc` 或 `/dev`。
 
 ## 5. 信任边界
 
@@ -180,7 +180,7 @@ kernel_lkm: an unsigned external module cannot import these symbols on stock GKI
 
 ### 设备冒烟测试示例
 
-`external_linker/examples/device_smoke.rs` 通过真实的 `/dev/gki_linker` 执行 7 步生命周期：读取 ABI、注册视图、注册目标、绑定、lookup 验证、两次 unbind、分离目标和移除视图。目标进程必须具有应用 UID（`>= 10000`），且 `/proc/<pid>/cmdline` 的第一个参数必须是包名形式（`com.example.app` 或 `com.example.app:process`）。
+`tr1hook/examples/device_smoke.rs` 通过真实的 `/dev/gki_linker` 执行 7 步生命周期：读取 ABI、注册视图、注册目标、绑定、lookup 验证、两次 unbind、分离目标和移除视图。目标进程必须具有应用 UID（`>= 10000`），且 `/proc/<pid>/cmdline` 的第一个参数必须是包名形式（`com.example.app` 或 `com.example.app:process`）。
 
 ```sh
 # 静态 musl 示例（使用 Android NDK 链接器或兼容的 aarch64 链接器）：
@@ -197,8 +197,8 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-ld \
 ### 用户空间
 
 ```sh
-cargo test -p external_linker
-cargo check --target aarch64-linux-android -p external_linker
+cargo test -p tr1hook
+cargo check --target aarch64-linux-android -p tr1hook
 ```
 
 如果要为 `aarch64-linux-android` 生成真实二进制文件，请配置 Android NDK 链接器（例如 `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`）；本仓库已完成 `cargo check` 和静态 musl `device_smoke` 构建。
@@ -215,7 +215,7 @@ cargo check --target aarch64-linux-android -p external_linker
 
 - `cargo test --workspace`：**14 个测试通过，0 个失败**。
 - `cargo check --workspace --examples`：**通过**。
-- `cargo check --target aarch64-linux-android -p external_linker`：**通过**。
+- `cargo check --target aarch64-linux-android -p tr1hook`：**通过**。
 - `device_smoke` 静态 `aarch64-unknown-linux-musl` 示例**已构建**（686K，静态 ELF）。
 - `kernel_lkm.ko` 使用真实的 `android16-6.12` GKI KDIR **已构建**（501K，`modinfo` vermagic：`6.12.97-android16-7-g68cbc68b62af-ab17208047-4k SMP preempt mod_unload modversions aarch64`；modpost 已解析全部符号）。
 - KMI 白名单检查对该模块**报告 26 个导入符号中有 14 个**在白名单之外（Rust `kernel`/`core` 符号以及 `_copy_from_user`/`_copy_to_user`）；这与原生 GKI 上的 `Protected symbol` 拒绝一致。
