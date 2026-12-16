@@ -1,114 +1,116 @@
 # trizygisk
 
-`trizygisk`, sıfırdan yazılmış, `zygote`/Zygisk enjeksiyonu kullanmayan bir GKI politika ve bağlayıcı mimarisidir. Çekirdek modülü hedef, mount görünümü (view) ve bağlama durumunu tutar. Kullanıcı alanındaki `external_linker` süreç kimliğini doğrular, görünüm kökünü hazırlar ve çekirdeğin verdiği bağlama jetonunu yönetir.
+**English** | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [简体中文](README.zh-CN.md)
 
-Bu proje başka bir root/Zygisk modülünün dosyalarına yama yapmaz. Kasumi Next ile kurulan uyum, aynı savunmacı ilkelerin bağımsız bir uygulamasıdır; Kasumi Next'in ikilileriyle veya özel ABI'siyle bağlantı kurmaz.
+`trizygisk` is a GKI policy and linker architecture written from scratch that does not use `zygote`/Zygisk injection. The kernel module stores the target, mount view, and binding state. The userspace `external_linker` process verifies the process identity, prepares the view root, and manages the binding token issued by the kernel.
 
-> Bu depo bir kancalama (hook), ELF yükleyici veya kod enjeksiyon motoru değildir. Gerçek mount kurulumu ve hedefe özgü bağlama işlemleri bu katmanın dışındadır. Buradaki "bağlama", çekirdeğin tanıdığı bir hedef + görünüm nesli + jeton kaydıdır.
+This project does not patch the files of another root/Zygisk module. The compatibility alignment with Kasumi Next is an independent implementation of the same defensive principles; it does not link to Kasumi Next binaries or to its private ABI.
 
-## 1. Seçilen hedef ve sürümler
+> This repository is not a hook, ELF loader, or code injection engine. Actual mount setup and target-specific binding operations are outside this layer. "Binding" here means a target recognized by the kernel + a view generation + a token record.
 
-| Alan | Seçim |
+## 1. Selected target and versions
+
+| Field | Choice |
 |---|---|
-| Çekirdek mimarisi | `arm64` |
-| GKI dalı | GKI 2.0 ACK `android16-6.12` (Linux `6.12.97`) |
-| Çekirdek yapısı | Rust-for-Linux `CONFIG_RUST=y`, Linux 6.12 `miscdevice` / `ioctl` API'si |
-| `KDIR` | `/path/to/gki/kernel/build` (Makefile varsayılanı; gerçek `android16-6.12` GKI derleme ağacıyla değiştirin) |
-| Çekirdek modülü dili | `no_std` Rust, `kernel` crate; Kbuild v6.12 `no_std` ve edisyon bayraklarını kendisi ekler |
-| Çekirdek araç zinciri | Android Rust `1.82.0.p2` (`linux-x86/1.82.0.p2`, `rustc 1.82.0-dev`), LLVM/Clang 19 uyumlu GKI ortamı, `bindgen 0.72.1` |
-| Kullanıcı alanı | Rust `edition = "2024"`, hedef `aarch64-linux-android` (`arm64-v8a`) |
-| Bu makinedeki kullanıcı alanı araç zinciri | `rustc 1.100.1`, `cargo 1.100.1` |
+| Kernel architecture | `arm64` |
+| GKI branch | GKI 2.0 ACK `android16-6.12` (Linux `6.12.97`) |
+| Kernel configuration | Rust-for-Linux `CONFIG_RUST=y`, Linux 6.12 `miscdevice` / `ioctl` API |
+| `KDIR` | `/path/to/gki/kernel/build` (Makefile default; replace with the real `android16-6.12` GKI build tree) |
+| Kernel module language | `no_std` Rust, `kernel` crate; Kbuild v6.12 adds the `no_std` and edition flags itself |
+| Kernel toolchain | Android Rust `1.82.0.p2` (`linux-x86/1.82.0.p2`, `rustc 1.82.0-dev`), LLVM/Clang 19 compatible GKI environment, `bindgen 0.72.1` |
+| Userspace | Rust `edition = "2024"`, target `aarch64-linux-android` (`arm64-v8a`) |
+| Userspace toolchain on this machine | `rustc 1.100.1`, `cargo 1.100.1` |
 
-Çekirdek modülü Cargo ile değil, Kbuild ile çekirdeğin kendi `rustc` ve `kernel` crate'i kullanılarak derlenir. Bu nedenle `kernel_lkm` Cargo çalışma alanının dışındadır. `kernel_lkm/Cargo.toml` kaynak manifestosunda `edition = "2024"` yazar; gerçek çekirdek derlemesinde `no_std` ve edisyonu Kbuild'in `rust_common_flags` bayrakları belirler. Çekirdek kaynağı 2021 ve 2024'te geçerli sözdizimi kullanır ve `#![no_std]` niteliğini kendisi eklemez. Modülü hedef cihazın tam KMI'sına ve çekirdeği derleyen aynı Rust araç zincirine göre ayrı derleyin.
+The kernel module is built with Kbuild, not Cargo, using the kernel's own `rustc` and `kernel` crate. For this reason `kernel_lkm` is outside the Cargo workspace. `kernel_lkm/Cargo.toml` says `edition = "2024"` as a source manifest; in the actual kernel build, the `rust_common_flags` flags of Kbuild determine `no_std` and the edition. The kernel source uses syntax valid in both 2021 and 2024 editions and does not add the `#![no_std]` attribute itself. Build the module separately for the exact KMI of the target device and with the same Rust toolchain that built the kernel.
 
-GKI Rust sembolleri için `RUSTC_FORCE_RUSTC_VERSION=rustc-android` ayarlanmalıdır; aksi halde `kernel` ve `core` sembol hash'leri GKI `vmlinux.symvers` ile uyuşmaz. KDIR'da `CONFIG_RUST_INLINE_HELPERS=y` ve `RUSTC_CLANG_LLVM_COMPATIBLE=y` bulunmalıdır.
+Set `RUSTC_FORCE_RUSTC_VERSION=rustc-android` for GKI Rust symbols; otherwise the `kernel` and `core` symbol hashes do not match GKI `vmlinux.symvers`. KDIR must have `CONFIG_RUST_INLINE_HELPERS=y` and `RUSTC_CLANG_LLVM_COMPATIBLE=y`.
 
-Kbuild, `Kbuild` dosyasında iki kapı uygular:
+Kbuild enforces two gates in the `Kbuild` file:
 
-1. `CONFIG_RUST=y` olmalıdır.
-2. Çekirdek sürümü en az `6.12` olmalıdır; kullanılan `MiscDevice::ioctl` ve `UserSlice` API'leri bu seriye göredir.
+1. `CONFIG_RUST=y` must be set.
+2. The kernel version must be at least `6.12`; the `MiscDevice::ioctl` and `UserSlice` APIs used here correspond to this series.
 
-## 2. Haberleşme arayüzü: özel `misc` cihaz + `ioctl`
+## 2. Communication interface: private `misc` device + `ioctl`
 
-`/dev/gki_linker` bir `misc` karakter cihazıdır. Neden `ioctl`:
+`/dev/gki_linker` is a `misc` character device. Why `ioctl`:
 
-- Yeni bir KMI sembolü ihraç etmez; modül mevcut çekirdek sembollerini kullanan bağımsız bir modüldür (stok GKI'de imzasız modül KMI kısıtı için §6'ya bakın).
-- `netlink` aile kaydı veya `sysfs` düğüm ağacı gerektirmez.
-- Sabit boyutlu, kopyalanan yapılar ve tek bir kilitli durum makinesi sağlar.
-- Cihaz düğümü erişimi SELinux/izinlerle daraltılabilir.
+- It does not export a new KMI symbol; the module is a standalone module that uses existing kernel symbols (see §6 for the KMI restriction on unsigned modules in stock GKI).
+- It needs no `netlink` family registration or `sysfs` node tree.
+- It provides fixed-size copied structures and a single locked state machine.
+- Device node access can be restricted with SELinux/permissions.
 
-Özel `ioctl` sihirli numarası `0xEC`'dir. Tüm yükler sabit boyutludur; dolgu alanları açıkça yazılmıştır ve iki tarafta `static_assert`/test ile kilitlenmiştir.
+The private `ioctl` magic number is `0xEC`. All payloads have fixed sizes; padding fields are written explicitly and locked down with `static_assert`/tests on both sides.
 
-| Komut | Numara | Yön | Yük boyutu | Görev |
+| Command | Number | Direction | Payload size | Purpose |
 |---|---|---:|---:|---|
-| `GKI_LINKER_GET_ABI` | `0x00` | oku | 64 | ABI sürümü, sınırlar, profil adı, yetenek maskesi |
-| `GKI_LINKER_VIEW_REGISTER` | `0x10` | yaz | 168 | Görünümü kaydet; yüksek nesil eski bağlamaları geçersiz kılar |
-| `GKI_LINKER_VIEW_REMOVE` | `0x11` | yaz | 24 | Görünümü kaldır; `FORCE` ile hedefleri ve bağlamaları da temizle |
-| `GKI_LINKER_TARGET_REGISTER` | `0x20` | yaz | 72 | Hedefi `(pid, start_time)` ile kaydet |
-| `GKI_LINKER_TARGET_LOOKUP` | `0x21` | oku/yaz | 96 | Hedefin güncel görünüm neslini ve bağlama durumunu döndür |
-| `GKI_LINKER_TARGET_REMOVE` | `0x22` | yaz | 24 | Hedefi ve varsa bağlamasını kaldır |
-| `GKI_LINKER_BIND` | `0x30` | oku/yaz | 56 | Hedefi görünüm nesline bağla; jeton üret |
-| `GKI_LINKER_UNBIND` | `0x31` | yaz | 40 | Jeton eşleşiyorsa bağlamayı kaldır |
+| `GKI_LINKER_GET_ABI` | `0x00` | read | 64 | ABI version, limits, profile name, capability mask |
+| `GKI_LINKER_VIEW_REGISTER` | `0x10` | write | 168 | Register a view; a higher generation invalidates old bindings |
+| `GKI_LINKER_VIEW_REMOVE` | `0x11` | write | 24 | Remove a view; with `FORCE`, also clean up targets and bindings |
+| `GKI_LINKER_TARGET_REGISTER` | `0x20` | write | 72 | Register a target with `(pid, start_time)` |
+| `GKI_LINKER_TARGET_LOOKUP` | `0x21` | read/write | 96 | Return the target's current view generation and binding state |
+| `GKI_LINKER_TARGET_REMOVE` | `0x22` | write | 24 | Remove a target and its binding, if any |
+| `GKI_LINKER_BIND` | `0x30` | read/write | 56 | Bind the target to the view generation; generate a token |
+| `GKI_LINKER_UNBIND` | `0x31` | write | 40 | Remove the binding if the token matches |
 
-Hata kodları:
+Error codes:
 
-| `errno` | Anlamı |
+| `errno` | Meaning |
 |---|---|
-| `EPERM` | Çağıranın süreç grubu kimliği bildirilen `linker_pid` ile uyuşmuyor veya hedef UID uygulama aralığının dışında |
-| `ENOENT` | Görünüm, hedef veya bağlama yok |
-| `EAGAIN` | Görünüm nesli veya bağlama jetonu eskimiş |
-| `EEXIST` | Aynı görünüm nesli farklı kök kimliğiyle kaydedilmiş |
-| `EBUSY` | Görünüm hâlâ kullanımda ya da hedef zaten bağlı ve değiştirilemez |
-| `ENOSPC` | Sabit tablo sınırı aşıldı |
-| `EINVAL` / `ENOTTY` | Geçersiz alan/ABI ya da bilinmeyen komut |
+| `EPERM` | The caller's process group ID does not match the reported `linker_pid`, or the target UID is outside the application range |
+| `ENOENT` | View, target, or binding does not exist |
+| `EAGAIN` | View generation or binding token is stale |
+| `EEXIST` | The same view generation is already registered with a different root identity |
+| `EBUSY` | The view is still in use, or the target is already bound and cannot be changed |
+| `ENOSPC` | Fixed table limit exceeded |
+| `EINVAL` / `ENOTTY` | Invalid field/ABI or unknown command |
 
-Sabit sınırlar: en fazla 64 hedef, 16 görünüm, 128 bayt yol, 32 bayt uygulama etiketi (en fazla 31 ASCII karakter).
+Fixed limits: at most 64 targets, 16 views, 128-byte path, 32-byte application label (at most 31 ASCII characters).
 
-### Çekirdek durum makinesi
+### Kernel state machine
 
-- **Görünüm nesli:** Aynı `view_id` için daha yüksek `generation` kaydedilirse görünüm güncellenir ve o görünümdeki tüm etkin bağlamalar tek kilit altında geçersiz kılınır. Hedefler kalır; yeniden bağlanmaları gerekir. Aynı nesil ve aynı kök kimliği idempotenttir; farklı kök kimliği `EEXIST` döndürür.
-- **PID yeniden kullanımı:** Aynı `pid` farklı `start_time` ile gelirse eski hedef ve bağlaması silinir. Eski bağlama jetonu yeni sürece etki edemez.
-- **Bağlama:** Hedef, görünüm ve güncel görünüm nesli eşleşmelidir. Her hedefin en fazla bir bağlaması olur. Jetonlar sıfırdan farklıdır ve etkin bir jetonla çakışmayacak biçimde tekilden artar.
-- **Çağıran denetimi:** `BIND` ve `UNBIND` istekleri, çağıranın süreç grubu kimliğinin (`current!().group_leader().pid()`) istekteki `linker_pid` değerine eşit olmasını ister.
-- **Güvenli temizleme:** `TARGET_REMOVE` hedefin bağlamasını da siler. `VIEW_REMOVE` `FORCE` olmadan hedef varsa `EBUSY` döndürür; `FORCE` ile o görünümdeki tüm hedefleri ve bağlamaları tek işlemde temizler. `UNBIND` eski bir jetona yeni bağlamayı silme izni vermez (`EAGAIN`).
+- **View generation:** If a higher `generation` is registered for the same `view_id`, the view is updated and all active bindings in that view are invalidated under a single lock. Targets remain; they must be bound again. The same generation with the same root identity is idempotent; a different root identity returns `EEXIST`.
+- **PID reuse:** If the same `pid` appears with a different `start_time`, the old target and its binding are deleted. The old binding token cannot affect the new process.
+- **Binding:** The target, view, and current view generation must match. Each target has at most one binding. Tokens are non-zero and increase monotonically without colliding with an active token.
+- **Caller check:** `BIND` and `UNBIND` requests require the caller's process group ID (`current!().group_leader().pid()`) to equal the `linker_pid` value in the request.
+- **Safe cleanup:** `TARGET_REMOVE` also deletes the target's binding. `VIEW_REMOVE` returns `EBUSY` if the view still has targets without `FORCE`; with `FORCE`, it removes all targets and bindings in that view in one operation. `UNBIND` with an old token cannot remove a new binding (`EAGAIN`).
 
-## 3. Mount / yol tutarlılığı (Kasumi Next uyumlu kurgu)
+## 3. Mount / path consistency (Kasumi Next compatible design)
 
-Çekirdek tarafında mount syscall'ı çağrılmaz. Bunun yerine görünümün yol ve kimlik sözleşmesi çekirdekte zorunlu tutulur:
+The mount syscall is not called on the kernel side. Instead, the view's path and identity contract is enforced in the kernel:
 
-- Her görünümün kökü yalnızca `/data/adb/gki_linker/views/<view_id>` olabilir. Yol, görünüm kimliğinin ondalık biçimiyle tam olarak eşleşmeli ve alanın kalanı NUL olmalıdır. `.`, `..`, çift eğik çizgi, sondaki eğik çizgi veya başka bir dizin kabul edilmez.
-- `/system`, `/vendor`, `/apex`, `/product`, `/odm`, `/data/data`, `/data/user`, `/data/adb/modules`, `/data/adb/ksu`, `/data/adb/magisk` gibi korumalı öneklerin altına görünüm kökü yerleştirilemez. Bu, sistem veya başka bir modülün yolunu gölgelemeyi/üzerine mount etmeyi engellemeyi amaçlar.
-- Görünüm kaydı `root_dev` ve `root_ino` alanlarını taşır. Kullanıcı alanı kök dizinin gerçek dizin olduğunu, sembolik bağlantı olmadığını, kanonik yolunun sabit yolla aynı olduğunu ve izinlerinin `0700` olduğunu doğrular.
-- Bağlama sırasında broker kökü yeniden inceler. `dev`/`ino` değişmişse bağlama reddedilir ve yeni bir görünüm nesli kaydedilmesi gerekir.
-- Hedefler yalnızca uygulama UID aralığında (`uid >= 10000`) kabul edilir; root ve düşük UID'li sistem süreçleri hedef olamaz. Uygulama etiketi ASCII paket adı biçimindedir ve yol ayırıcısı içeremez.
+- A view root can only be `/data/adb/gki_linker/views/<view_id>`. The path must exactly match the decimal form of the view ID, and the rest of the field must be NUL. `.`, `..`, double slashes, a trailing slash, or any other directory are rejected.
+- A view root cannot be placed under protected prefixes such as `/system`, `/vendor`, `/apex`, `/product`, `/odm`, `/data/data`, `/data/user`, `/data/adb/modules`, `/data/adb/ksu`, `/data/adb/magisk`. This aims to prevent shadowing or mounting over a system path or another module's path.
+- View registration carries `root_dev` and `root_ino` fields. Userspace verifies that the root directory is a real directory, not a symbolic link, that its canonical path equals the fixed path, and that its permissions are `0700`.
+- During binding, the broker re-inspects the root. If `dev`/`ino` changed, the binding is rejected and a new view generation must be registered.
+- Targets are accepted only in the application UID range (`uid >= 10000`); root and low-UID system processes cannot be targets. The application label has the form of an ASCII package name and cannot contain a path separator.
 
-Bu ilkeler Kasumi Next tarzı izole görünüm kurgusuyla uyumludur: sabit özel kök, kanonik yol, başka modülün alanına dokunmama ve nesil tutarlılığı. Bu depo Kasumi Next'in kendi çekirdek modülüne veya kullanıcı alanı dosyalarına bağlanmaz.
+These principles align with Kasumi Next style isolated-view design: a fixed private root, canonical path, no touching another module's area, and generation consistency. This repository does not connect to Kasumi Next's own kernel module or userspace files.
 
-**Kapsam sınırı:** Gerçek mount namespace oluşturma, bind mount, `pivot_root` ve sembolik bağlantı yerleştirme işlemleri bu depoda yoktur. `FixedViewStore` yalnızca sabit kök dizinini hazırlar ve doğrular. Mount işlemini yapan katman, görünüm kökünü bu sözleşmeye göre doldurmalı ve ardından `register_view` / bağlama akışını çağırmalıdır.
+**Scope limit:** Real mount namespace creation, bind mounts, `pivot_root`, and symbolic-link placement are not in this repository. `FixedViewStore` only prepares and verifies the fixed root directory. The layer that performs mounting must populate the view root according to this contract and then call `register_view` / the binding flow.
 
-## 4. Kullanıcı alanı bağlayıcısı
+## 4. Userspace linker
 
-`external_linker` üç katmandan oluşur:
+`external_linker` consists of three layers:
 
-- `protocol.rs`: çekirdek ABI'sinin birebir aynası, `ioctl` numaraları, yol/etiket politikası ve boyut testleri.
-- `connector.rs`: `IoctlTransport`, `DeviceTransport`, tipli `Bridge`, `/proc` tabanlı `ProcfsProbe`, `FixedViewStore` ve yüksek seviyeli `ExternalLinker`.
-- `lib.rs`: hata türü, `errno` sabitleri ve dışa aktarımlar.
+- `protocol.rs`: an exact mirror of the kernel ABI, `ioctl` numbers, path/label policy, and size tests.
+- `connector.rs`: `IoctlTransport`, `DeviceTransport`, typed `Bridge`, `/proc`-based `ProcfsProbe`, `FixedViewStore`, and high-level `ExternalLinker`.
+- `lib.rs`: error type, `errno` constants, and re-exports.
 
-### Akış
+### Flow
 
-1. `ExternalLinker::open_device()` `/dev/gki_linker` düğümünü açar ve `GET_ABI` yanıtını doğrular. ABI sürümü, sihirli numara, sınırlar, cihaz adı, `kasumi-next-v1` profil adı ve yetenek maskesi eşleşmezse bağlantı reddedilir.
-2. `register_view(view_id, generation)` sabit kökü hazırlar/inceler ve `(dev, ino, generation)` bilgisini çekirdeğe kaydeder.
-3. `register_target(pid, selector, view_id)` şu alanları doğrular:
-   - `/proc/<pid>/stat` alan 22: `start_time` (PID yeniden kullanımına karşı süreç kimliği),
-   - `/proc/<pid>/status` `Uid:` satırının etkin UID'si,
-   - `/proc/<pid>/cmdline` ilk argümanı: paket adı ya da `paket:özel_süreç` biçimi.
-   Zombi/ölü süreçler, root/system UID'leri, etiketi veya UID'si uyuşmayan süreçler reddedilir.
-4. `bind(target)` süreci yeniden inceler, görünüm kökünü yeniden doğrular ve `BIND` çağrısını kendi süreç kimliğiyle yapar. Süreç kimliği değişmişse eski hedef çekirdekten güvenle kaldırılır ve `Identity` hatası döndürülür.
-5. `lookup(pid)` canlı sürecin güncel çekirdek kaydını döndürür; `binding` alanı yoksa hedef kayıtlı ama bağsızdır.
-6. `unbind(binding)` yalnızca jeton eşleşiyorsa bağlamayı kaldırır. Jeton zaten yoksa veya eskimişse işlem başarılı sayılır; yeni bir bağlama zarar görmez.
-7. `detach_target(target)`, `remove_view(view_id, generation, force)` ve `shutdown(force)` hata yollarında ve kapanışta güvenli temizlik sağlar.
+1. `ExternalLinker::open_device()` opens `/dev/gki_linker` and validates the `GET_ABI` response. The connection is rejected if the ABI version, magic number, limits, device name, `kasumi-next-v1` profile name, or capability mask do not match.
+2. `register_view(view_id, generation)` prepares/inspects the fixed root and registers `(dev, ino, generation)` with the kernel.
+3. `register_target(pid, selector, view_id)` validates these fields:
+   - `/proc/<pid>/stat` field 22: `start_time` (process identity against PID reuse),
+   - `/proc/<pid>/status` effective UID from the `Uid:` line,
+   - `/proc/<pid>/cmdline` first argument: package name or `package:private_process` form.
+   Zombie/dead processes, root/system UIDs, and processes with mismatched label or UID are rejected.
+4. `bind(target)` re-inspects the process, re-verifies the view root, and sends the `BIND` request with its own process identity. If the process identity changed, the old target is safely removed from the kernel and an `Identity` error is returned.
+5. `lookup(pid)` returns the live process's current kernel record; if there is no `binding` field, the target is registered but unbound.
+6. `unbind(binding)` removes the binding only if the token matches. If the token is already gone or stale, the operation is treated as successful; a new binding is not harmed.
+7. `detach_target(target)`, `remove_view(view_id, generation, force)`, and `shutdown(force)` provide safe cleanup on error paths and at shutdown.
 
-### Örnek kullanım
+### Example use
 
 ```rust
 use external_linker::{AppSelector, ExternalLinker};
@@ -130,40 +132,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ExternalLinker<T, P, V>` taşıma, süreç probu ve görünüm deposu için takılabilir bileşenler alır. Birim testleri gerçek `/proc` veya `/dev` olmadan sahte çekirdek, prob ve görünüm deposuyla tüm yaşam döngüsünü çalıştırır.
+`ExternalLinker<T, P, V>` accepts pluggable components for transport, process probe, and view store. Unit tests run the full lifecycle with a fake kernel, probe, and view store without a real `/proc` or `/dev`.
 
-## 5. Güven sınırı
+## 5. Trust boundary
 
-- `/dev/gki_linker` yalnızca ayrıcalıklı broker tarafından erişilebilir olmalıdır (root sahipliği ve `0600` izin; SELinux politikasıyla ek sınırlama). Çekirdek modülü ayrıca yetki kontrolü yapmaz; erişim denetimi cihaz düğümü ve SELinux katmanına aittir.
-- Broker, init PID ad alanında çalışmalıdır; aksi halde `current!().group_leader().pid()` ile `/proc` PID'i farklı olabilir.
-- Çekirdek, yapısal değişmezleri ve nesil/jeton tutarlılığını zorunlu tutar. Canlı süreç doğrulaması ve gerçek mount bütünlüğü kullanıcı alanındaki broker'ın sorumluluğudur.
-- `FixedViewStore`, `/data/adb/gki_linker/views` tabanının root tarafından kontrol edildiğini varsayar. Sabit önek dışında dizin oluşturmaz. Yerel dosya sistemi yarışlarına karşı tam koruma için çağıran ortamın bu tabanı güvenilir tutması gerekir.
-- Çekirdek durumu modül kaldırılana kadar kalıcıdır. Broker çökerse yeni broker bilinen `view_id` için `remove_view(..., force=true)` veya `shutdown(true)` çağırarak temizlik yapabilir. Çekirdek, kayıtlı görünümleri listeleyen bir `ioctl` sunmaz.
+- `/dev/gki_linker` should be accessible only to the privileged broker (root ownership and `0600` permissions; further restricted by SELinux policy). The kernel module does not perform an additional privilege check; access control belongs to the device node and SELinux layer.
+- The broker must run in the init PID namespace; otherwise the PID from `current!().group_leader().pid()` and `/proc` can differ.
+- The kernel enforces structural invariants and generation/token consistency. Live process verification and actual mount integrity are the responsibility of the userspace broker.
+- `FixedViewStore` assumes the `/data/adb/gki_linker/views` base is controlled by root. It does not create directories outside the fixed prefix. For full protection against local filesystem races, the calling environment must keep this base trusted.
+- Kernel state persists until the module is unloaded. If the broker crashes, a new broker can clean up by calling `remove_view(..., force=true)` or `shutdown(true)` for known `view_id` values. The kernel does not provide an `ioctl` to list registered views.
 
-## 6. Derleme ve doğrulama
+## 6. Build and verification
 
-### Çekirdek modülü
+### Kernel module
 
-Önkoşullar: `CONFIG_RUST=y`, `CONFIG_RUST_INLINE_HELPERS=y` ve `kernel` crate meta verileri hazır, gerçek `android16-6.12` `arm64` GKI yapı ağacı; çekirdeği derleyenle uyumlu Android Rust `1.82.0.p2`, LLVM/Clang 19 uyumlu GKI toolchain'i ve `bindgen`. GKI derleme ortamınızın araç zinciri değişkenlerini kullanın.
+Prerequisites: `CONFIG_RUST=y`, `CONFIG_RUST_INLINE_HELPERS=y`, prepared `kernel` crate metadata, a real `android16-6.12` `arm64` GKI build tree; Android Rust `1.82.0.p2` compatible with the kernel build, an LLVM/Clang 19 compatible GKI toolchain, and `bindgen`. Use the toolchain environment variables of your GKI build environment.
 
 ```sh
 cd kernel_lkm
 make KDIR=/path/to/gki/kernel/build
-# Sonuç: kernel_lkm.ko
+# Result: kernel_lkm.ko
 make KDIR=/path/to/gki/kernel/build clean
 ```
 
-Kbuild `kernel_lkm-y := src/lib.o` ile `src/lib.rs` dosyasını Rust kurallarıyla derler ve bileşik modülü `kernel_lkm.ko` olarak bağlar. Rastgele bir ana hattı çekirdeğiyle denemeyin; KMI ve Rust ABI'si cihaz çekirdeğiyle eşleşmelidir.
+Kbuild compiles `src/lib.rs` with its Rust rules via `kernel_lkm-y := src/lib.o` and links the composite module as `kernel_lkm.ko`. Do not try a random mainline kernel; the KMI and Rust ABI must match the device kernel.
 
-### KMI whitelist denetimi
+### KMI whitelist check
 
-`make` sonunda `kernel_lkm/check_kmi_whitelist.py` çalışır. Modülün tanımsız sembollerini (`nm -u kernel_lkm.ko`) hedef GKI KMI whitelist'i ile karşılaştırır. Whitelist şu sırayla bulunur:
+At the end of `make`, `kernel_lkm/check_kmi_whitelist.py` runs. It compares the module's undefined symbols (`nm -u kernel_lkm.ko`) with the target GKI KMI whitelist. The whitelist is found in this order:
 
-1. `KMI_WHITELIST=/path/to/abi_symbollist.raw` (açıkça verilirse),
+1. `KMI_WHITELIST=/path/to/abi_symbollist.raw` (if given explicitly),
 2. `$(KDIR)/abi_symbollist.raw`,
-3. `$(KDIR)/gki/<arch>/symbols/*` dosyalarının birleşimi (`arm64` için `aarch64`).
+3. the union of `$(KDIR)/gki/<arch>/symbols/*` files (`aarch64` for `arm64`).
 
-Whitelist dışında içe aktarılan semboller listelenir ve derleme hata ile biter; böylece stok GKI'de imzasız modülün neden `-EACCES` (`Protected symbol`) aldığı daha modül yüklenmeden görülür. Örnek çıktı:
+Imported symbols outside the whitelist are listed and the build ends with an error, so it is visible before the module is loaded why an unsigned module gets `-EACCES` (`Protected symbol`) on stock GKI. Example output:
 
 ```text
 kernel_lkm: ERROR: 14 of 26 imported symbol(s) are outside the target GKI KMI whitelist:
@@ -174,61 +176,69 @@ kernel_lkm: ERROR: 14 of 26 imported symbol(s) are outside the target GKI KMI wh
 kernel_lkm: an unsigned external module cannot import these symbols on stock GKI; the loader rejects them with -EACCES ("Protected symbol") ...
 ```
 
-Denetimi yalnızca uyarı olarak çalıştırmak için `KMI_WHITELIST_WARN_ONLY=1` kullanın. Whitelist dosyası yoksa denetim hata verir; dış ağaç `KDIR` kullanıyorsanız `KMI_WHITELIST` ile yolunu verin.
+To run the check as a warning only, use `KMI_WHITELIST_WARN_ONLY=1`. If the whitelist file is absent, the check fails; if you use an out-of-tree `KDIR`, provide its path with `KMI_WHITELIST`.
 
-### Cihaz duman testi örneği
+### Device smoke test example
 
-`external_linker/examples/device_smoke.rs` gerçek `/dev/gki_linker` üzerinden 7 adımlı yaşam döngüsünü çalıştırır: ABI okuma, görünüm kaydı, hedef kaydı, bağlama, lookup doğrulaması, iki kez unbind, hedef ayırma ve görünüm kaldırma. Hedef süreç uygulama UID'sinde (`>= 10000`) olmalı ve `/proc/<pid>/cmdline` ilk argümanı paket adı (`com.example.app` veya `com.example.app:process`) biçiminde olmalıdır.
+`external_linker/examples/device_smoke.rs` runs a 7-step lifecycle over the real `/dev/gki_linker`: ABI read, view registration, target registration, binding, lookup verification, unbind twice, target detach, and view removal. The target process must have an application UID (`>= 10000`) and the first argument of `/proc/<pid>/cmdline` must be in package name form (`com.example.app` or `com.example.app:process`).
 
 ```sh
-# Statik musl örneği (Android NDK bağlayıcısı veya uyumlu bir aarch64 linker ile):
+# Static musl example (with the Android NDK linker or a compatible aarch64 linker):
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-ld \
   cargo build --release --example device_smoke --target aarch64-unknown-linux-musl
 
-# Cihazda root olarak, /dev/gki_linker yüklüyken:
-./device_smoke --pid <uygulama-pid> [--view-id 7] [--generation 1]
-# Başarılı çıktının sonu: "SMOKE OK" ve çıkış kodu 0.
+# On the device as root, with /dev/gki_linker loaded:
+./device_smoke --pid <app-pid> [--view-id 7] [--generation 1]
+# End of successful output: "SMOKE OK" and exit code 0.
 ```
 
-Hata durumunda örnek `shutdown(true)` çağırarak bu çalışmadan kalan çekirdek durumunu temizler. `FixedViewStore` nedeniyle `/data/adb/gki_linker/views/<view_id>` dizini oluşturulabilir olmalıdır.
+On error, the example calls `shutdown(true)` to clean up kernel state left by this run. Because of `FixedViewStore`, the `/data/adb/gki_linker/views/<view_id>` directory must be creatable.
 
-### Kullanıcı alanı
+### Userspace
 
 ```sh
 cargo test -p external_linker
 cargo check --target aarch64-linux-android -p external_linker
 ```
 
-`aarch64-linux-android` için gerçek bir ikili üretmek isterseniz Android NDK bağlayıcısını (ör. `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`) ayarlayın; bu depoda `cargo check` ve statik musl `device_smoke` derlemesi yapılmıştır.
+To produce a real binary for `aarch64-linux-android`, configure an Android NDK linker (for example `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`); `cargo check` and the static musl `device_smoke` build were performed in this repository.
 
-### Bu çalışma alanında görülen sonuçlar
+### Continuous integration
 
-- `cargo test --workspace`: **14 test geçti, 0 başarısız**.
-- `cargo check --workspace --examples`: **başarılı**.
-- `cargo check --target aarch64-linux-android -p external_linker`: **başarılı**.
-- `device_smoke` statik `aarch64-unknown-linux-musl` örneği **derlendi** (686K, statik ELF).
-- `kernel_lkm.ko` gerçek `android16-6.12` GKI KDIR'ı ile **derlendi** (501K, `modinfo` vermagic: `6.12.97-android16-7-g68cbc68b62af-ab17208047-4k SMP preempt mod_unload modversions aarch64`; modpost tüm sembolleri çözdü).
-- KMI whitelist denetimi bu modül için **26 içe aktarılan sembolden 14'ünü** whitelist dışında raporlar (Rust `kernel`/`core` sembolleri ile `_copy_from_user`/`_copy_to_user`); bu, stok GKI'deki `Protected symbol` reddiyle eşleşir.
+`.github/workflows/ci.yml` runs on every push and pull request:
 
-### GKI yükleme sınırı ve QEMU doğrulaması
+- `cargo test --workspace --locked`
+- `cargo check --workspace --all-targets --locked`
+- `kernel_lkm/check_kmi_whitelist.py` against a small ELF fixture and a temporary KMI whitelist to verify the pass and reject paths (the hosted runner does not have a full GKI `KDIR`).
 
-Resmi GKI `Image-17208047` QEMU'da boot ettirildi; `insmod kernel_lkm.ko` stok imajda `Permission denied` (`insmod_rc=13`) verdi. Dmesg nedeni: `kernel_lkm: Protected symbol: ... (err -13)`. Stok GKI'de `CONFIG_TRIM_UNUSED_KSYMS=y` ve `CONFIG_MODULE_SIG_PROTECT=y` açıktır; imzasız dış modül, KMI whitelist'i dışındaki vmlinux sembollerini (Rust `kernel`/`core` crate sembolleri ve `_copy_from_user` dahil) içe aktaramaz. Bu nedenle bu `kernel_lkm.ko` stok GKI Image'da imzasız modül olarak yüklenemez. Gerçek cihazda GKI imza anahtarıyla imzalanması veya GKI derlemesine dahil edilmesi/sembollerin whitelist'e eklenmesi gerekir; bu ortamda özel GKI imza anahtarı ve fiziksel Android cihaz yoktur.
+### Results observed in this workspace
 
-Uçtan uca `ioctl` akışı, aynı gerçek `android16-6.12` kaynak ağacından (`/tmp/gki/common`) QEMU için yerel olarak derlenen test çekirdeğiyle doğrulandı: `6.12.97-gki-smoke`, `CONFIG_RUST=y`, `CONFIG_RUST_INLINE_HELPERS=y`, `CONFIG_TRIM_UNUSED_KSYMS=n`, `CONFIG_MODULE_SIG=n`, `CONFIG_MODVERSIONS=n` (arm64 defconfig tabanlı). Modül aynı kaynaktan aynı KDIR ile ayrıca derlendi (36K, vermagic `6.12.97-gki-smoke SMP preempt mod_unload aarch64`). QEMU `-M virt -cpu cortex-a72` ile:
+- `cargo test --workspace`: **14 tests passed, 0 failed**.
+- `cargo check --workspace --examples`: **passed**.
+- `cargo check --target aarch64-linux-android -p external_linker`: **passed**.
+- The `device_smoke` static `aarch64-unknown-linux-musl` example **built** (686K, static ELF).
+- `kernel_lkm.ko` **built** with the real `android16-6.12` GKI KDIR (501K, `modinfo` vermagic: `6.12.97-android16-7-g68cbc68b62af-ab17208047-4k SMP preempt mod_unload modversions aarch64`; modpost resolved all symbols).
+- The KMI whitelist check **reports 14 of 26 imported symbols** outside the whitelist for this module (Rust `kernel`/`core` symbols plus `_copy_from_user`/`_copy_to_user`); this matches the `Protected symbol` rejection on stock GKI.
+
+### GKI loading limit and QEMU verification
+
+The official GKI `Image-17208047` was booted in QEMU; `insmod kernel_lkm.ko` returned `Permission denied` (`insmod_rc=13`) on the stock image. Dmesg reason: `kernel_lkm: Protected symbol: ... (err -13)`. Stock GKI enables `CONFIG_TRIM_UNUSED_KSYMS=y` and `CONFIG_MODULE_SIG_PROTECT=y`; an unsigned external module cannot import vmlinux symbols outside the KMI whitelist (including Rust `kernel`/`core` crate symbols and `_copy_from_user`). Therefore this `kernel_lkm.ko` cannot be loaded as an unsigned module on a stock GKI Image. On a real device it must be signed with the GKI signing key or included in the GKI build/the symbols must be added to the whitelist; this environment has no private GKI signing key and no physical Android device.
+
+The end-to-end `ioctl` flow was verified with a test kernel built locally for QEMU from the same real `android16-6.12` source tree (`/tmp/gki/common`): `6.12.97-gki-smoke`, `CONFIG_RUST=y`, `CONFIG_RUST_INLINE_HELPERS=y`, `CONFIG_TRIM_UNUSED_KSYMS=n`, `CONFIG_MODULE_SIG=n`, `CONFIG_MODVERSIONS=n` (based on arm64 defconfig). The module was also built from the same source with the same KDIR (36K, vermagic `6.12.97-gki-smoke SMP preempt mod_unload aarch64`). With QEMU `-M virt -cpu cortex-a72`:
 
 - `insmod_rc=0`; dmesg: `kernel_lkm: gki_linker: policy bridge ready (ABI 1)`;
-- misc cihazı: `/dev/gki_linker` (`10:257`);
-- hedef: `pid=62`, `uid=10123`, `cmdline=com.example.gki_smoke`;
-- `device_smoke`: ABI `1`, `magic=0xec`, `profile=kasumi-next-v1`; 7 adımın tamamı geçti, `SMOKE OK`, `device_smoke_rc=0`;
-- dmesg: view registered, target registered, bound, unbound, target removed, view removed satırları görüldü.
+- misc device: `/dev/gki_linker` (`10:257`);
+- target: `pid=62`, `uid=10123`, `cmdline=com.example.gki_smoke`;
+- `device_smoke`: ABI `1`, `magic=0xec`, `profile=kasumi-next-v1`; all 7 steps passed, `SMOKE OK`, `device_smoke_rc=0`;
+- dmesg: view registered, target registered, bound, unbound, target removed, view removed lines observed.
 
-**Sınır:** Bu doğrulama resmi stok GKI imajı veya fiziksel Android cihazı üzerinde değil, aynı `android16-6.12` kaynağından test yapılandırmasıyla derlenmiş QEMU ARM64 çekirdeği üzerindedir. Stok GKI'de imzasız yükleme ve gerçek cihaz davranışı doğrulanmadı; stok GKI testi için modülün GKI imzası/KMI whitelist'i gerekir.
+**Limit:** This verification was not on an official stock GKI image or a physical Android device, but on a QEMU ARM64 kernel built from the same `android16-6.12` source with a test configuration. Unsigned loading on stock GKI and real device behavior were not verified; a stock GKI test requires the module's GKI signature/KMI whitelist.
 
-Cihazda ilk kontrol için (GKI imzalı uygun `.ko` ile):
+For the first check on a device (with a suitable GKI-signed `.ko`):
 
 ```sh
 insmod kernel_lkm.ko
 dmesg | grep gki_linker
-# Beklenen: "gki_linker: policy bridge ready (ABI 1)"
+# Expected: "gki_linker: policy bridge ready (ABI 1)"
 ls -l /dev/gki_linker
 ```
