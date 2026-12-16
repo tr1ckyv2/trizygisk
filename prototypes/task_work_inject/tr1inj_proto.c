@@ -37,6 +37,8 @@
 #include <linux/kprobes.h>
 #include <linux/cred.h>
 #include <linux/capability.h>
+#include <linux/refcount.h>
+#include <linux/wait.h>
 #include <asm/cacheflush.h>
 #include <asm/processor.h>
 
@@ -79,27 +81,40 @@ typedef struct vm_area_struct *(*install_special_mapping_fn)(
 	unsigned long vm_flags, const struct vm_special_mapping *spec);
 typedef int (*do_munmap_fn)(struct mm_struct *mm, unsigned long start,
 			    size_t len, struct list_head *uf);
+typedef bool (*task_work_cancel_fn)(struct task_struct *task,
+				    struct callback_head *cb);
 
 static install_special_mapping_fn install_special_mapping_p;
 static do_munmap_fn do_munmap_p;
+static task_work_cancel_fn task_work_cancel_p;
 
 static LIST_HEAD(proto_maps);
 static DEFINE_SPINLOCK(proto_maps_lock);
+static atomic_t proto_live_maps = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(proto_maps_wq);
 
-struct proto_map {
-	struct list_head link;
-	struct mm_struct *mm; /* mmgrab'd */
-	unsigned long addr;
-	struct page *page;
-	struct page *pages[2];
-	struct vm_special_mapping spec;
-};
+struct proto_map;
 
 struct proto_work {
 	struct callback_head cb;
 	struct proto_map *map;
 	unsigned long user_code;
 	unsigned long user_data;
+};
+
+struct proto_map {
+	struct list_head link;
+	struct mm_struct *mm; /* mmgrab'd */
+	struct task_struct *task; /* get_task_struct'd */
+	u32 pid;
+	unsigned long addr;
+	struct page *page;
+	struct page *pages[2];
+	struct vm_special_mapping spec;
+	refcount_t refs;
+	bool listed;
+	bool unmapped;
+	struct proto_work work;
 };
 
 static unsigned long lookup_kallsyms_symbol(const char *name)
@@ -114,6 +129,76 @@ static unsigned long lookup_kallsyms_symbol(const char *name)
 	addr = (unsigned long)kp.addr;
 	unregister_kprobe(&kp);
 	return addr;
+}
+
+static void proto_map_release(struct proto_map *m)
+{
+	if (m->mm) {
+		mmdrop(m->mm);
+		m->mm = NULL;
+	}
+	if (m->task) {
+		put_task_struct(m->task);
+		m->task = NULL;
+	}
+	if (m->page) {
+		__free_pages(m->page, 0);
+		m->page = NULL;
+	}
+	kfree(m);
+	if (atomic_dec_and_test(&proto_live_maps))
+		wake_up(&proto_maps_wq);
+}
+
+static void proto_map_put(struct proto_map *m)
+{
+	if (refcount_dec_and_test(&m->refs))
+		proto_map_release(m);
+}
+
+static void proto_map_get(struct proto_map *m)
+{
+	refcount_inc(&m->refs);
+}
+
+/*
+ * Called under the target mm's mmap_write_lock when the VMA disappears
+ * (munmap, mremap failure, exec, exit) and from our own rollback path.
+ * Drop the list ref and cancel a still-pending task_work callback so the
+ * work ref is released too. The map itself is freed by the final put.
+ */
+static void proto_spec_close(const struct vm_special_mapping *sm,
+			     struct vm_area_struct *vma)
+{
+	struct proto_map *m = container_of(sm, struct proto_map, spec);
+	u32 pid = m->pid;
+	unsigned long addr = m->addr;
+	bool listed;
+
+	(void)vma;
+	spin_lock(&proto_maps_lock);
+	m->unmapped = true;
+	listed = m->listed;
+	if (listed) {
+		list_del_init(&m->link);
+		m->listed = false;
+	}
+	spin_unlock(&proto_maps_lock);
+
+	if (m->task && task_work_cancel_p &&
+	    task_work_cancel_p(m->task, &m->work.cb))
+		proto_map_put(m); /* work ref */
+	if (listed)
+		proto_map_put(m); /* list ref */
+	pr_info("tr1inj_proto: released pid=%u addr=0x%lx\n", pid, addr);
+}
+
+static int proto_spec_mremap(const struct vm_special_mapping *sm,
+			     struct vm_area_struct *new_vma)
+{
+	(void)sm;
+	(void)new_vma;
+	return -EINVAL;
 }
 
 static bool proto_vma_is_hidden(const struct vm_area_struct *vma)
@@ -221,34 +306,37 @@ static unsigned long proto_find_free_addr(struct mm_struct *mm,
 static void proto_work_cb(struct callback_head *cb)
 {
 	struct proto_work *w = container_of(cb, struct proto_work, cb);
-	struct pt_regs *regs = task_pt_regs(current);
-	void *base = page_address(w->map->page);
+	struct proto_map *m = w->map;
+	bool unmapped;
 
-	/* Save the original user register state into the mapped data page. */
-	memcpy(base + SNAP_OFF, regs, sizeof(*regs));
+	spin_lock(&proto_maps_lock);
+	unmapped = m->unmapped;
+	spin_unlock(&proto_maps_lock);
 
-	regs->regs[0] = w->user_data;
-	regs->pc = w->user_code;
-	kfree(w);
+	if (!unmapped) {
+		struct pt_regs *regs = task_pt_regs(current);
+		void *base = page_address(m->page);
+
+		/* Save the original user register state into the data page. */
+		memcpy(base + SNAP_OFF, regs, sizeof(*regs));
+
+		regs->regs[0] = w->user_data;
+		regs->pc = w->user_code;
+	}
+	proto_map_put(m); /* work ref */
 }
 
-static void proto_map_destroy(struct proto_map *m)
+/* Drop a detached list ref after unmapping a still-live VMA. */
+static void proto_map_unmap_and_put(struct proto_map *m)
 {
-	if (!m)
-		return;
-	if (m->mm) {
-		if (mmget_not_zero(m->mm)) {
-			mmap_write_lock(m->mm);
-			if (do_munmap_p)
-				do_munmap_p(m->mm, m->addr, PAGE_SIZE, NULL);
-			mmap_write_unlock(m->mm);
-			mmput(m->mm);
-		}
-		mmdrop(m->mm);
+	if (!READ_ONCE(m->unmapped) && m->mm && mmget_not_zero(m->mm)) {
+		mmap_write_lock(m->mm);
+		if (!READ_ONCE(m->unmapped) && do_munmap_p)
+			do_munmap_p(m->mm, m->addr, PAGE_SIZE, NULL);
+		mmap_write_unlock(m->mm);
+		mmput(m->mm);
 	}
-	if (m->page)
-		__free_pages(m->page, 0);
-	kfree(m);
+	proto_map_put(m);
 }
 
 static long proto_inject(struct tr1inj_req *req)
@@ -257,7 +345,6 @@ static long proto_inject(struct tr1inj_req *req)
 	const struct cred *cred;
 	struct mm_struct *mm;
 	struct proto_map *m;
-	struct proto_work *w = NULL;
 	struct vm_area_struct *vma;
 	unsigned long addr;
 	void *base;
@@ -293,15 +380,22 @@ static long proto_inject(struct tr1inj_req *req)
 	}
 
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
-	w = kzalloc(sizeof(*w), GFP_KERNEL);
-	if (!m || !w) {
+	if (!m) {
 		ret = -ENOMEM;
-		goto out_err;
+		goto out_mm;
 	}
+	atomic_inc(&proto_live_maps);
+	refcount_set(&m->refs, 1);
+	m->task = task;
+	get_task_struct(task);
+	m->pid = req->pid;
+
 	m->page = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	if (!m->page) {
 		ret = -ENOMEM;
-		goto out_err;
+		proto_map_put(m);
+		m = NULL;
+		goto out_mm;
 	}
 
 	base = page_address(m->page);
@@ -316,6 +410,8 @@ static long proto_inject(struct tr1inj_req *req)
 	m->pages[1] = NULL;
 	m->spec.name = NULL;
 	m->spec.pages = m->pages;
+	m->spec.close = proto_spec_close;
+	m->spec.mremap = proto_spec_mremap;
 
 	mmgrab(mm);
 	m->mm = mm;
@@ -324,58 +420,60 @@ static long proto_inject(struct tr1inj_req *req)
 	addr = proto_find_free_addr(mm, PAGE_SIZE);
 	if (!addr) {
 		mmap_write_unlock(mm);
-		mmdrop(mm);
-		m->mm = NULL;
 		ret = -ENOMEM;
-		goto out_err;
+		proto_map_put(m);
+		m = NULL;
+		goto out_mm;
 	}
 	vma = install_special_mapping_p(mm, addr, PAGE_SIZE,
 		VM_READ | VM_WRITE | VM_EXEC |
 		VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC |
 		VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY,
 		&m->spec);
-	mmap_write_unlock(mm);
 	if (IS_ERR(vma)) {
 		ret = PTR_ERR(vma);
-		mmdrop(mm);
-		m->mm = NULL;
-		goto out_err;
+		mmap_write_unlock(mm);
+		proto_map_put(m);
+		m = NULL;
+		goto out_mm;
 	}
-	m->addr = addr;
 
+	m->addr = addr;
+	m->listed = true;
+	proto_map_get(m); /* list ref */
 	spin_lock(&proto_maps_lock);
 	list_add_tail(&m->link, &proto_maps);
 	spin_unlock(&proto_maps_lock);
 
-	w->map = m;
-	w->user_code = addr + PAGE_OFF;
-	w->user_data = addr + DATA_OFF;
-
-	init_task_work(&w->cb, proto_work_cb);
-	ret = task_work_add(task, &w->cb, TWA_SIGNAL);
+	m->work.map = m;
+	m->work.user_code = addr + PAGE_OFF;
+	m->work.user_data = addr + DATA_OFF;
+	init_task_work(&m->work.cb, proto_work_cb);
+	proto_map_get(m); /* work ref */
+	ret = task_work_add(task, &m->work.cb, TWA_SIGNAL);
 	if (ret) {
-		kfree(w);
-		w = NULL;
+		proto_map_put(m); /* work ref */
 		spin_lock(&proto_maps_lock);
-		list_del(&m->link);
+		list_del_init(&m->link);
+		m->listed = false;
 		spin_unlock(&proto_maps_lock);
-		proto_map_destroy(m);
+		if (do_munmap_p)
+			do_munmap_p(mm, addr, PAGE_SIZE, NULL);
+		proto_map_put(m); /* list ref */
+		mmap_write_unlock(mm);
+		proto_map_put(m); /* local ref */
 		m = NULL;
 		goto out_mm;
 	}
+	mmap_write_unlock(mm);
+	proto_map_put(m); /* local ref */
+	m = NULL;
+
 	req->addr = addr;
 	pr_info("tr1inj_proto: injected pid=%u addr=0x%lx marker=0x%llx magic=0x%llx\n",
 		req->pid, addr, req->marker_addr, req->magic);
 	ret = 0;
-	goto out_mm;
 
-out_err:
-	if (m) {
-		if (m->page)
-			__free_pages(m->page, 0);
-		kfree(m);
-	}
-	kfree(w);
 out_mm:
 	mmput(mm);
 	put_task_struct(task);
@@ -434,7 +532,10 @@ static int __init proto_init(void)
 	install_special_mapping_p = (install_special_mapping_fn)
 		lookup_kallsyms_symbol("_install_special_mapping");
 	do_munmap_p = (do_munmap_fn)lookup_kallsyms_symbol("do_munmap");
-	if (!install_special_mapping_p || !do_munmap_p) {
+	task_work_cancel_p = (task_work_cancel_fn)
+		lookup_kallsyms_symbol("task_work_cancel");
+	if (!install_special_mapping_p || !do_munmap_p ||
+	    !task_work_cancel_p) {
 		pr_err("tr1inj_proto: cannot resolve memory helpers\n");
 		return -ENOENT;
 	}
@@ -467,20 +568,27 @@ static int __init proto_init(void)
 
 static void __exit proto_exit(void)
 {
-	struct proto_map *m, *tmp;
+	struct proto_map *m;
 
 	misc_deregister(&proto_dev);
 	unregister_kretprobe(&proto_smap_kp);
 	unregister_kretprobe(&proto_map_kp);
 
-	spin_lock(&proto_maps_lock);
-	list_for_each_entry_safe(m, tmp, &proto_maps, link) {
-		list_del(&m->link);
-		spin_unlock(&proto_maps_lock);
-		proto_map_destroy(m);
+	for (;;) {
 		spin_lock(&proto_maps_lock);
+		if (list_empty(&proto_maps)) {
+			spin_unlock(&proto_maps_lock);
+			break;
+		}
+		m = list_first_entry(&proto_maps, struct proto_map, link);
+		list_del_init(&m->link);
+		m->listed = false;
+		spin_unlock(&proto_maps_lock);
+		proto_map_unmap_and_put(m);
 	}
-	spin_unlock(&proto_maps_lock);
+
+	/* Wait until all map refs, including task_work callbacks, are gone. */
+	wait_event(proto_maps_wq, atomic_read(&proto_live_maps) == 0);
 	pr_info("tr1inj_proto: unloaded\n");
 }
 
