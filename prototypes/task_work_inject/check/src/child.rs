@@ -54,10 +54,6 @@ pub(crate) struct ChildArgs {
     pub procpaths2_mode: c_int,
 }
 
-unsafe extern "C" {
-    fn tr1inj_install_crash_handler(marker: *const u64);
-}
-
 fn say_raw(args: Arguments) {
     let text = format!("{args}");
     let _ = sys::write_all(1, text.as_bytes());
@@ -172,9 +168,7 @@ pub(crate) fn run_child(args: ChildArgs) -> i32 {
             sys::prctl(sys::PR_SET_DUMPABLE, 1, 0, 0, 0);
         }
     }
-    unsafe {
-        tr1inj_install_crash_handler(MARKER.as_ptr());
-    }
+    crate::crash::install_crash_handler(MARKER.as_ptr());
     if args.procpaths2_mode != 0 {
         // Touch the marker page, poll path, and deeper stack frames before
         // the root snapshots smaps_rollup, so only the injected VMA changes

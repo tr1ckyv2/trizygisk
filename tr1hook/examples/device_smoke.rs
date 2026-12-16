@@ -47,9 +47,7 @@ fn usage(program: &str) -> String {
 
 fn parse_options() -> Result<Options, String> {
     let mut args = env::args();
-    let program = args
-        .next()
-        .unwrap_or_else(|| "device_smoke".to_owned());
+    let program = args.next().unwrap_or_else(|| "device_smoke".to_owned());
     let mut pid: Option<u32> = None;
     let mut view_id = DEFAULT_VIEW_ID;
     let mut generation = DEFAULT_GENERATION;
@@ -57,7 +55,9 @@ fn parse_options() -> Result<Options, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pid" => {
-                let value = args.next().ok_or_else(|| "--pid needs a value".to_owned())?;
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--pid needs a value".to_owned())?;
                 pid = Some(
                     value
                         .parse::<u32>()
@@ -112,7 +112,9 @@ fn read_effective_uid(pid: u32) -> Result<u32, String> {
             continue;
         };
         let mut fields = rest.split_whitespace();
-        let _real = fields.next().ok_or_else(|| "Uid line is empty".to_owned())?;
+        let _real = fields
+            .next()
+            .ok_or_else(|| "Uid line is empty".to_owned())?;
         let effective = fields
             .next()
             .ok_or_else(|| "Uid line has no effective UID".to_owned())?;
@@ -125,8 +127,8 @@ fn read_effective_uid(pid: u32) -> Result<u32, String> {
 
 /// Reads argv[0] from `/proc/<pid>/cmdline` and derives the package label.
 fn read_app_label(pid: u32) -> Result<String, String> {
-    let cmdline =
-        fs::read(format!("/proc/{pid}/cmdline")).map_err(|err| format!("read /proc/{pid}/cmdline: {err}"))?;
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+        .map_err(|err| format!("read /proc/{pid}/cmdline: {err}"))?;
     let first = cmdline.split(|&byte| byte == 0).next().unwrap_or(&[]);
     if first.is_empty() {
         return Err(format!("target {pid} has an empty cmdline argv[0]"));
@@ -176,9 +178,10 @@ fn run_lifecycle(
 
     println!("[4/7] lookup bound target");
     let status = linker.lookup(options.pid)?;
-    let active = status.binding.as_ref().ok_or_else(|| {
-        LinkerError::Protocol("lookup after bind returned no binding".to_owned())
-    })?;
+    let active = status
+        .binding
+        .as_ref()
+        .ok_or_else(|| LinkerError::Protocol("lookup after bind returned no binding".to_owned()))?;
     if active.binding_id != binding.binding_id {
         return Err(LinkerError::Protocol(format!(
             "lookup returned binding {} after bind returned {}",
@@ -217,7 +220,10 @@ fn run_lifecycle(
     }
     println!("      detached");
 
-    println!("[7/7] remove view {} generation {}", options.view_id, options.generation);
+    println!(
+        "[7/7] remove view {} generation {}",
+        options.view_id, options.generation
+    );
     linker.remove_view(options.view_id, Some(options.generation), false)?;
     println!("      view removed");
     Ok(())
@@ -269,13 +275,12 @@ fn main() -> ExitCode {
         }
     };
 
-    let abi = linker.abi().clone();
+    let abi = *linker.abi();
     println!(
         "ABI version={} magic={:#x} profile={} targets={} views={}",
         abi.abi_version,
         abi.ioctl_magic,
-        String::from_utf8_lossy(&abi.policy_profile)
-            .trim_end_matches('\0'),
+        String::from_utf8_lossy(&abi.policy_profile).trim_end_matches('\0'),
         abi.max_targets,
         abi.max_views
     );

@@ -5,6 +5,9 @@ edition = "2024"
 description = "Userspace hardening checks for the tr1inj prototype"
 license = "GPL-2.0-only"
 
+[dependencies]
+libc = "0.2.167"
+
 [lib]
 name = "tr1inj_check"
 path = "src/lib.rs"

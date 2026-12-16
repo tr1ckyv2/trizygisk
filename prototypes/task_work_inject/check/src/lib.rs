@@ -8,6 +8,7 @@
 use std::fs;
 
 pub mod child;
+pub mod crash;
 pub mod ioctl;
 pub mod procfs;
 pub mod protocol;

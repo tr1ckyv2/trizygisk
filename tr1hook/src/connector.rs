@@ -1620,8 +1620,7 @@ mod tests {
         })));
         let views = Arc::new(Mutex::new(BTreeMap::new()));
 
-        let result =
-            Tr1Hook::new(SharedKernel(kernel), SharedProbe(process), FakeViews(views));
+        let result = Tr1Hook::new(SharedKernel(kernel), SharedProbe(process), FakeViews(views));
         assert!(matches!(result, Err(LinkerError::Protocol(_))));
     }
 
