@@ -301,6 +301,18 @@ int main(void)
 		       strerror(errno));
 		return 1;
 	}
+	memset(&req, 0, sizeof(req));
+	req.pid = getpid();
+	req.marker_addr = (uint64_t)(uintptr_t)&marker;
+	req.magic = MAGIC;
+	errno = 0;
+	r = ioctl(fd, PROTO_IOC_INJECT, &req);
+	printf("ROOT low_uid_target r=%ld errno=%d rejected=%d\n", r, errno,
+	       r != 0 && errno == EPERM);
+	if (r == 0 || errno != EPERM) {
+		close(fd);
+		return 1;
+	}
 	if (pipe(pfd) != 0) {
 		printf("FAIL pipe errno=%d\n", errno);
 		return 1;
