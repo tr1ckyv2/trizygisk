@@ -3,19 +3,19 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <ucontext.h>
 
 #include "tr1inj_proc.h"
+#include "tr1inj_scenario.h"
 
 #define PROTO_IOCTL_MAGIC 'T'
 #define MAGIC 0x5452314a4e4a4543ULL
@@ -56,6 +56,19 @@ struct child_info {
 	uint64_t marker_addr;
 };
 
+_Static_assert(sizeof(struct child_info) == 16, "wire child_info size");
+_Static_assert(offsetof(struct child_info, marker_addr) == 8,
+	       "wire child_info marker offset");
+_Static_assert(sizeof(struct tr1inj_req) == 32, "inject request size");
+_Static_assert(PROTO_IOC_INJECT == 0xc0205401UL, "inject ioctl value");
+_Static_assert(sizeof(struct tr1inj_child_args) == 32,
+	       "Rust/C child args size");
+_Static_assert(sizeof(struct tr1inj_procmap_result) == 40,
+	       "Rust/C procmap result size");
+_Static_assert(sizeof(struct rollup_vals) == 80, "Rust/C rollup size");
+_Static_assert(sizeof(struct stat_vals) == 96, "Rust/C stat size");
+_Static_assert(sizeof(int) == 4, "wire ack is 32-bit int");
+
 static volatile uint64_t marker;
 
 static void say(const char *fmt, ...)
@@ -70,40 +83,43 @@ static void say(const char *fmt, ...)
 	if (n > 0) {
 		if (n > (int)sizeof(buf))
 			n = sizeof(buf);
-		write(1, buf, n);
+		if (write(1, buf, (size_t)n) < 0)
+			return;
 	}
+}
+
+static uintptr_t crash_pc(const ucontext_t *uc)
+{
+#if defined(__aarch64__)
+	return (uintptr_t)uc->uc_mcontext.pc;
+#elif defined(__x86_64__)
+	return (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+#else
+	(void)uc;
+	return 0;
+#endif
+}
+
+static uintptr_t crash_sp(const ucontext_t *uc)
+{
+#if defined(__aarch64__)
+	return (uintptr_t)uc->uc_mcontext.sp;
+#elif defined(__x86_64__)
+	return (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+#else
+	(void)uc;
+	return 0;
+#endif
 }
 
 static void crash_handler(int sig, siginfo_t *si, void *ctx)
 {
 	ucontext_t *uc = ctx;
+
 	dprintf(2, "CHILD signal=%d code=%d addr=%p pc=%p sp=%p marker=0x%llx\n",
-		sig, si->si_code, si->si_addr,
-		(void *)(uintptr_t)uc->uc_mcontext.pc,
-		(void *)(uintptr_t)uc->uc_mcontext.sp,
-		(unsigned long long)marker);
+		sig, si->si_code, si->si_addr, (void *)crash_pc(uc),
+		(void *)crash_sp(uc), (unsigned long long)marker);
 	_exit(99);
-}
-
-static int run_rust_wxcheck(pid_t pid, unsigned long addr)
-{
-	char pidbuf[32], addrbuf[32];
-	pid_t c;
-	int st;
-
-	snprintf(pidbuf, sizeof(pidbuf), "%d", (int)pid);
-	snprintf(addrbuf, sizeof(addrbuf), "%lx", addr);
-	c = fork();
-	if (c < 0)
-		return -1;
-	if (c == 0) {
-		execl("/tr1inj_check", "tr1inj_check", "maps", pidbuf,
-		      addrbuf, (char *)NULL);
-		_exit(127);
-	}
-	if (waitpid(c, &st, 0) < 0)
-		return -1;
-	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
 static void print_tracerpid(void)
@@ -112,7 +128,7 @@ static void print_tracerpid(void)
 	int present = 0, err = 0, rc;
 
 	rc = tr1inj_read_tracerpid("/proc/self/status", line, sizeof(line),
-				    &present, &err);
+				   &present, &err);
 	if (rc == -2) {
 		say("CHILD status open errno=%d\n", err);
 		return;
@@ -141,10 +157,66 @@ static void dump_maps(const char *tag)
 	say("MAPS %s END\n", tag);
 }
 
-static int child_main(int info_fd, int hold_mode, int unmap_mode,
-		      int exec_mode, int procpaths_mode, int procpaths2_mode,
-		      int cmd_fd, int ack_fd)
+long tr1inj_ioctl_inject(int fd, uint32_t pid, uint64_t marker_addr,
+			 uint64_t magic, uint64_t *addr_out, int *err_out)
 {
+	struct tr1inj_req req;
+	long r;
+
+	memset(&req, 0, sizeof(req));
+	req.pid = pid;
+	req.marker_addr = marker_addr;
+	req.magic = magic;
+	errno = 0;
+	r = ioctl(fd, PROTO_IOC_INJECT, &req);
+	*err_out = errno;
+	*addr_out = req.addr;
+	return r;
+}
+
+int tr1inj_ioctl_procmap_query(pid_t pid, unsigned long addr,
+			       struct tr1inj_procmap_result *out)
+{
+	struct procmap_query q;
+	char path[64];
+	int mfd;
+
+	memset(out, 0, sizeof(*out));
+	snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
+	mfd = open(path, O_RDONLY);
+	if (mfd < 0) {
+		out->open_err = errno;
+		return -1;
+	}
+	memset(&q, 0, sizeof(q));
+	q.size = sizeof(q);
+	q.query_addr = addr;
+	errno = 0;
+	out->r = ioctl(mfd, PROCMAP_QUERY_IOC, &q);
+	out->err = errno;
+	close(mfd);
+	out->start = q.vma_start;
+	out->end = q.vma_end;
+	out->flags = q.vma_flags;
+	return 0;
+}
+
+void tr1inj_exec_child(void)
+{
+	say("CHILD exec-child uid=%d alive pid=%d\n", getuid(), getpid());
+	sleep(4);
+}
+
+int tr1inj_child_main(const struct tr1inj_child_args *args)
+{
+	const int info_fd = args->info_fd;
+	const int cmd_fd = args->cmd_fd;
+	const int ack_fd = args->ack_fd;
+	const int hold_mode = args->hold_mode;
+	const int unmap_mode = args->unmap_mode;
+	const int exec_mode = args->exec_mode;
+	const int procpaths_mode = args->procpaths_mode;
+	const int procpaths2_mode = args->procpaths2_mode;
 	struct child_info info;
 	int base_lines, base_rwxp, after_lines, after_rwxp;
 	int base_smaps, base_smaps_rwxp, after_smaps, after_smaps_rwxp;
@@ -163,6 +235,7 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 		prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
 	{
 		struct sigaction sa;
+
 		memset(&sa, 0, sizeof(sa));
 		sa.sa_sigaction = crash_handler;
 		sa.sa_flags = SA_SIGINFO;
@@ -170,8 +243,7 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 		sigaction(SIGBUS, &sa, NULL);
 	}
 	dump_maps("CHILD_BASELINE");
-	if (tr1inj_maps_stats("/proc/self/maps", &base_lines, &base_rwxp) !=
-			0 ||
+	if (tr1inj_maps_stats("/proc/self/maps", &base_lines, &base_rwxp) != 0 ||
 	    tr1inj_maps_stats("/proc/self/smaps", &base_smaps,
 			      &base_smaps_rwxp) != 0) {
 		say("CHILD baseline maps failed\n");
@@ -213,17 +285,19 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 	if (exec_mode == 2) {
 		struct timespec ts = { .tv_sec = 0,
 				       .tv_nsec = 300 * 1000 * 1000 };
-		char *av[] = { "tr1inj_test", "--exec-child", NULL };
+		char *av[] = { "tr1inj_runner", "--exec-child", NULL };
 
 		nanosleep(&ts, NULL);
 		say("CHILD race execing pid=%d\n", getpid());
-		execv("/tr1inj_test", av);
+		execv("/tr1inj_runner", av);
 		say("CHILD race exec failed errno=%d\n", errno);
 		return 8;
 	}
 
 	for (i = 0; i < 150; i++) {
-		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+		struct timespec ts = { .tv_sec = 0,
+				       .tv_nsec = 20 * 1000 * 1000 };
+
 		nanosleep(&ts, NULL);
 		if (marker == MAGIC)
 			break;
@@ -316,10 +390,8 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 	if (procpaths_mode) {
 		unsigned long ssize = 0, sdata = 0, vsize = 0, vdata = 0;
 		uint64_t addr = 0;
-		struct procmap_query q;
-		int mfd, qok, res;
-		long qr;
-		int qe;
+		struct tr1inj_procmap_result q;
+		int qok, res;
 
 		if (tr1inj_read_statm("/proc/self/statm", &ssize, &sdata) !=
 			    0 ||
@@ -332,26 +404,20 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 			say("CHILD procpaths addr read failed\n");
 			return 6;
 		}
-		memset(&q, 0, sizeof(q));
-		q.size = sizeof(q);
-		q.query_addr = addr;
-		mfd = open("/proc/self/maps", O_RDONLY);
-		if (mfd < 0) {
-			say("CHILD procpaths maps open failed errno=%d\n", errno);
+		if (tr1inj_ioctl_procmap_query(getpid(), (unsigned long)addr,
+					       &q) != 0) {
+			say("CHILD procpaths maps open failed errno=%d\n",
+			    q.open_err);
 			return 6;
 		}
-		errno = 0;
-		qr = ioctl(mfd, PROCMAP_QUERY_IOC, &q);
-		qe = errno;
-		close(mfd);
-		qok = tr1inj_procmap_query_child_ok(qr, qe);
+		qok = tr1inj_procmap_query_child_ok(q.r, q.err);
 		say("CHILD procpaths statm_size_delta=%ld statm_data_delta=%ld status_vmsize_delta=%ld status_vmdata_delta=%ld\n",
 		    (long)(ssize - base_statm_size),
 		    (long)(sdata - base_statm_data),
 		    (long)(vsize - base_vmsize),
 		    (long)(vdata - base_vmdata));
 		say("CHILD procmap_query r=%ld errno=%d rejected=%d\n",
-		    qr, qe, qok);
+		    q.r, q.err, qok);
 		res = tr1inj_procpaths_child_ok(base_statm_size, base_statm_data,
 						ssize, sdata, base_vmsize,
 						base_vmdata, vsize, vdata,
@@ -382,10 +448,10 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 	}
 	dump_maps("CHILD_AFTER");
 	if (exec_mode) {
-		char *av[] = { "tr1inj_test", "--exec-child", NULL };
+		char *av[] = { "tr1inj_runner", "--exec-child", NULL };
 
 		say("CHILD execing pid=%d\n", getpid());
-		execv("/tr1inj_test", av);
+		execv("/tr1inj_runner", av);
 		say("CHILD exec failed errno=%d\n", errno);
 		return 8;
 	}
@@ -421,461 +487,4 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 	return tr1inj_maps_after_ok(base_lines, base_smaps, after_lines,
 				    after_rwxp, after_smaps,
 				    after_smaps_rwxp) ? 0 : 5;
-}
-
-static int root_numa_report(pid_t pid, unsigned long injected)
-{
-	char path[64];
-	int present = 0, rc;
-
-	snprintf(path, sizeof(path), "/proc/%d/numa_maps", pid);
-	rc = tr1inj_numa_maps_check(path, injected, &present);
-	if (rc < 0)
-		return -1;
-	printf("ROOT numa_maps injected=0x%lx raw_present=%d hidden=%d\n",
-	       (unsigned long)injected, present, !present);
-	return present;
-}
-
-static int root_file_report(pid_t pid, unsigned long injected, const char *kind)
-{
-	char path[64];
-	int present = 0, wx = 0, rx = 0, rc;
-
-	snprintf(path, sizeof(path), "/proc/%d/%s", pid, kind);
-	rc = tr1inj_root_file_check(path, injected, &present, &wx, &rx);
-	if (rc < 0) {
-		printf("ROOT %s read failed\n", kind);
-		return rc;
-	}
-	printf("ROOT %s injected=0x%lx raw_present=%d wx=%d rx=%d hidden=%d\n",
-	       kind, (unsigned long)injected, present, wx, rx, !present);
-	return rc;
-}
-
-int main(int argc, char **argv)
-{
-	int fd, pfd[2], cmd[2], ack[2], status;
-	int hold_mode = 0, unmap_mode = 0, failtw_mode = 0, exec_mode = 0;
-	int race_mode = 0, procpaths_mode = 0, procpaths2_mode = 0;
-	int raw_ok = 1;
-	int child_rc = -1;
-	unsigned long rb_size = 0, rb_data = 0, rb_vmsize = 0, rb_vmdata = 0;
-	struct rollup_vals root_base_rollup, root_after_rollup;
-	struct stat_vals root_base_stat, root_after_stat;
-	pid_t pid;
-	struct child_info info;
-	struct tr1inj_req req;
-	long r;
-
-	setbuf(stdout, NULL);
-	if (argc > 1 && !strcmp(argv[1], "--exec-child")) {
-		printf("CHILD exec-child uid=%d alive pid=%d\n", getuid(), getpid());
-		sleep(4);
-		return 0;
-	}
-	if (argc > 1 && !strcmp(argv[1], "--hold"))
-		hold_mode = 1;
-	if (argc > 1 && !strcmp(argv[1], "--exec"))
-		exec_mode = 1;
-	if (argc > 1 && !strcmp(argv[1], "--execrace-stale"))
-		race_mode = 1;
-	if (argc > 1 && !strcmp(argv[1], "--execrace-cb"))
-		race_mode = 2;
-	if (argc > 1 && !strcmp(argv[1], "--unmap"))
-		unmap_mode = 1;
-	if (argc > 1 && !strcmp(argv[1], "--failtw"))
-		failtw_mode = 1;
-	if (argc > 1 && !strcmp(argv[1], "--procpaths"))
-		procpaths_mode = 1;
-	if (argc > 1 && !strcmp(argv[1], "--procpaths2"))
-		procpaths2_mode = 1;
-	{
-		const char *env = getenv("TR1INJ_DEV_FD");
-		char *end = NULL;
-		long inherited = -1;
-
-		if (env && *env) {
-			errno = 0;
-			inherited = strtol(env, &end, 10);
-			if (errno != 0 || end == env || *end != '\0')
-				inherited = -1;
-		}
-		if (inherited < 0 || inherited > 1000000) {
-			printf("FAIL inherited /dev/tr1inj fd missing\n");
-			return 1;
-		}
-		fd = (int)inherited;
-	}
-	if (pipe(pfd) != 0 || pipe(cmd) != 0 || pipe(ack) != 0) {
-		printf("FAIL pipe errno=%d\n", errno);
-		return 1;
-	}
-	pid = fork();
-	if (pid < 0) {
-		printf("FAIL fork errno=%d\n", errno);
-		return 1;
-	}
-	if (pid == 0) {
-		close(fd);
-		close(pfd[0]);
-		close(cmd[1]);
-		close(ack[0]);
-		_exit(child_main(pfd[1], hold_mode, unmap_mode,
-				 race_mode ? 2 : exec_mode, procpaths_mode,
-				 procpaths2_mode, cmd[0], ack[1]));
-	}
-	close(pfd[1]);
-	close(cmd[0]);
-	close(ack[1]);
-	if (read(pfd[0], &info, sizeof(info)) != sizeof(info)) {
-		printf("FAIL child info read\n");
-		kill(pid, SIGKILL);
-		waitpid(pid, NULL, 0);
-		return 1;
-	}
-	close(pfd[0]);
-	printf("ROOT child pid=%u marker_addr=0x%llx\n", info.pid,
-	       (unsigned long long)info.marker_addr);
-
-	if (procpaths_mode) {
-		char mpath[64];
-
-		snprintf(mpath, sizeof(mpath), "/proc/%d/statm", pid);
-		if (tr1inj_read_statm(mpath, &rb_size, &rb_data) != 0) {
-			printf("FAIL root baseline statm\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		snprintf(mpath, sizeof(mpath), "/proc/%d/status", pid);
-		if (tr1inj_read_status_vm(mpath, &rb_vmsize, &rb_vmdata) != 0) {
-			printf("FAIL root baseline status\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-	}
-	if (procpaths2_mode) {
-		char mpath[64];
-
-		snprintf(mpath, sizeof(mpath), "/proc/%d/smaps_rollup", pid);
-		if (tr1inj_read_rollup(mpath, &root_base_rollup) != 0) {
-			printf("FAIL root baseline smaps_rollup\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		snprintf(mpath, sizeof(mpath), "/proc/%d/stat", pid);
-		if (tr1inj_read_stat(mpath, &root_base_stat) != 0) {
-			printf("FAIL root baseline stat\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-	}
-
-	memset(&req, 0, sizeof(req));
-	req.pid = info.pid;
-	req.marker_addr = info.marker_addr;
-	req.magic = MAGIC;
-	errno = 0;
-	r = ioctl(fd, PROTO_IOC_INJECT, &req);
-	printf("ROOT ioctl r=%ld errno=%d injected=0x%llx\n", r, errno,
-	       (unsigned long long)req.addr);
-	if (race_mode == 1) {
-		char mpath[64];
-		int lines = -1, rwxp = -1;
-
-		close(fd);
-		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
-		tr1inj_maps_stats(mpath, &lines, &rwxp);
-		printf("ROOT execrace-stale r=%ld errno=%d rejected=%d maps_rwxp=%d\n",
-		       r, errno, r != 0 && errno == ESRCH, rwxp);
-		if (r == 0 || errno != ESRCH || rwxp != 0) {
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		printf("ROOT execrace-stale leaving pid=%d alive for rmmod\n",
-		       pid);
-		return 0;
-	}
-	if (race_mode == 2) {
-		char mpath[64];
-		int lines = -1, rwxp = -1;
-
-		close(fd);
-		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
-		tr1inj_maps_stats(mpath, &lines, &rwxp);
-		printf("ROOT execrace-cb r=%ld errno=%d injected=0x%llx maps_rwxp=%d\n",
-		       r, errno, (unsigned long long)req.addr, rwxp);
-		if (r != 0 || rwxp != 0) {
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		printf("ROOT execrace-cb leaving pid=%d alive for rmmod\n",
-		       pid);
-		return 0;
-	}
-	if (failtw_mode) {
-		char mpath[64];
-		int lines = -1, rwxp = -1;
-
-		close(fd);
-		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
-		tr1inj_maps_stats(mpath, &lines, &rwxp);
-		printf("ROOT failtw r=%ld errno=%d rejected=%d maps_rwxp=%d\n",
-		       r, errno, r != 0 && errno == ESRCH, rwxp);
-		if (r == 0 || errno != ESRCH || rwxp != 0) {
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		printf("ROOT failtw leaving pid=%d alive for rmmod\n", pid);
-		return 0;
-	}
-	if (r != 0) {
-		close(fd);
-		kill(pid, SIGKILL);
-		waitpid(pid, NULL, 0);
-		return 1;
-	}
-	{
-		struct tr1inj_req req2;
-		long r2;
-
-		memset(&req2, 0, sizeof(req2));
-		req2.pid = info.pid;
-		req2.marker_addr = info.marker_addr;
-		req2.magic = MAGIC;
-		errno = 0;
-		r2 = ioctl(fd, PROTO_IOC_INJECT, &req2);
-		printf("ROOT duplicate r=%ld errno=%d rejected=%d\n", r2, errno,
-		       r2 != 0 && errno == EBUSY);
-		if (r2 == 0 || errno != EBUSY) {
-			close(fd);
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-	}
-	if (procpaths2_mode) {
-		uint64_t addr = (uint64_t)req.addr, pmval = 0;
-		unsigned long hs = (unsigned long)addr, he = hs + 4096;
-		struct rollup_compare rcmp;
-		struct map_files_result mf;
-		char mpath[64];
-		int numa_avail = 0, numa_present = 0;
-		int raw_r, raw_stat, raw_pm, ok_ret, wx_rc, mf_ok, numa_ok;
-		int nrc;
-		ssize_t pmn;
-		char rel = 1;
-
-		if (write(cmd[1], &addr, sizeof(addr)) != sizeof(addr)) {
-			printf("FAIL procpaths2 addr write errno=%d\n", errno);
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		if (read(ack[0], &child_rc, sizeof(child_rc)) !=
-		    sizeof(child_rc)) {
-			printf("FAIL procpaths2 ack read\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		wx_rc = run_rust_wxcheck(pid, hs);
-		snprintf(mpath, sizeof(mpath), "/proc/%d/smaps_rollup", pid);
-		if (tr1inj_read_rollup(mpath, &root_after_rollup) != 0) {
-			printf("FAIL root smaps_rollup read\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		snprintf(mpath, sizeof(mpath), "/proc/%d/stat", pid);
-		if (tr1inj_read_stat(mpath, &root_after_stat) != 0) {
-			printf("FAIL root stat read\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		snprintf(mpath, sizeof(mpath), "/proc/%d/map_files", pid);
-		memset(&mf, 0, sizeof(mf));
-		tr1inj_map_files_check(mpath, hs, he, &mf);
-		snprintf(mpath, sizeof(mpath), "/proc/%d/pagemap", pid);
-		pmn = tr1inj_read_pagemap_one(mpath, hs, &pmval, 0);
-		snprintf(mpath, sizeof(mpath), "/proc/%d/numa_maps", pid);
-		nrc = tr1inj_numa_maps_check(mpath, hs, &numa_present);
-		if (nrc == 0)
-			numa_avail = 1;
-		else
-			numa_present = 0;
-		if (write(cmd[1], &rel, 1) != 1) {
-			printf("FAIL procpaths2 release write\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		close(cmd[1]);
-		close(ack[0]);
-		close(fd);
-		memset(&rcmp, 0, sizeof(rcmp));
-		tr1inj_compare_rollup_root(&root_base_rollup,
-					   &root_after_rollup, &rcmp);
-		raw_r = rcmp.ok;
-		raw_stat = tr1inj_stat_equal(&root_base_stat, &root_after_stat);
-		raw_pm = tr1inj_pagemap_root_visible(pmn, pmval);
-		printf("ROOT procpaths2 rollup rss_delta=%ld pss_delta=%ld private_clean_delta=%ld referenced_delta=%ld shared_clean_delta=%ld private_dirty_delta=%ld raw_visible=%d\n",
-		       rcmp.rss_delta, rcmp.pss_delta, rcmp.private_clean_delta,
-		       rcmp.referenced_delta, rcmp.shared_clean_delta,
-		       rcmp.private_dirty_delta, raw_r);
-		printf("ROOT procpaths2 stat startstack=0x%lx kstkesp=0x%lx kstkeip=0x%lx raw_visible=%d\n",
-		       root_after_stat.v[2], root_after_stat.v[3],
-		       root_after_stat.v[4], raw_stat);
-		printf("ROOT procpaths2 map_files count=%d hidden_entry=%d lookup_rc=%d lookup_errno=%d raw_note=special_mapping_no_vm_file\n",
-		       mf.count, mf.has_hidden, mf.lookup_rc, mf.lookup_errno);
-		printf("ROOT procpaths2 pagemap n=%ld entry=0x%llx raw_visible=%d\n",
-		       (long)pmn, (unsigned long long)pmval, raw_pm);
-		printf("ROOT procpaths2 numa_maps avail=%d raw_present=%d\n",
-		       numa_avail, numa_present);
-		printf("ROOT procpaths2 rust_wx rc=%d ok=%d\n",
-		       wx_rc, wx_rc == 0);
-		printf("ROOT hide_lost=@RUNNER@\n");
-		if (waitpid(pid, &status, 0) < 0) {
-			printf("FAIL waitpid errno=%d\n", errno);
-			return 1;
-		}
-		printf("ROOT procpaths2 child_rc=%d exited=%d code=%d\n",
-		       child_rc, WIFEXITED(status),
-		       WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-		mf_ok = tr1inj_map_files_ok(mf.has_hidden, mf.lookup_rc,
-					    mf.lookup_errno);
-		numa_ok = tr1inj_numa_maps_root_ok(numa_avail, numa_present);
-		ok_ret = tr1inj_procpaths2_root_ok(
-			child_rc, WIFEXITED(status),
-			WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-			raw_r, raw_stat, raw_pm, mf_ok, numa_ok, wx_rc);
-		return ok_ret ? 0 : 1;
-	}
-	if (procpaths_mode) {
-		uint64_t addr = (uint64_t)req.addr;
-		unsigned long asize = 0, adata = 0, avmsize = 0, avmdata = 0;
-		struct procmap_query q;
-		char mpath[64];
-		int mfd, qok, raw_statm, raw_status;
-		long qr;
-		int qe;
-
-		if (write(cmd[1], &addr, sizeof(addr)) != sizeof(addr)) {
-			printf("FAIL procpaths addr write errno=%d\n", errno);
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		snprintf(mpath, sizeof(mpath), "/proc/%d/statm", pid);
-		tr1inj_read_statm(mpath, &asize, &adata);
-		snprintf(mpath, sizeof(mpath), "/proc/%d/status", pid);
-		tr1inj_read_status_vm(mpath, &avmsize, &avmdata);
-		memset(&q, 0, sizeof(q));
-		q.size = sizeof(q);
-		q.query_addr = addr;
-		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
-		mfd = open(mpath, O_RDONLY);
-		if (mfd < 0) {
-			printf("FAIL root procmap_query open errno=%d\n", errno);
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		errno = 0;
-		qr = ioctl(mfd, PROCMAP_QUERY_IOC, &q);
-		qe = errno;
-		close(mfd);
-		qok = tr1inj_procmap_query_root_ok(qr, q.vma_start, q.vma_end,
-						   q.vma_flags, addr);
-		if (read(ack[0], &child_rc, sizeof(child_rc)) !=
-		    sizeof(child_rc)) {
-			printf("FAIL procpaths ack read\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		close(cmd[1]);
-		close(ack[0]);
-		close(fd);
-		raw_statm = tr1inj_statm_root_visible(rb_size, rb_data, asize,
-						      adata);
-		raw_status = tr1inj_status_root_visible(rb_vmsize, rb_vmdata,
-							avmsize, avmdata);
-		printf("ROOT statm size_delta=%ld data_delta=%ld raw_visible=%d\n",
-		       (long)(asize - rb_size), (long)(adata - rb_data),
-		       raw_statm);
-		printf("ROOT status VmSize_delta=%ld VmData_delta=%ld raw_visible=%d\n",
-		       (long)(avmsize - rb_vmsize),
-		       (long)(avmdata - rb_vmdata), raw_status);
-		printf("ROOT procmap_query r=%ld errno=%d start=0x%llx end=0x%llx flags=0x%llx raw_visible=%d\n",
-		       qr, qe, (unsigned long long)q.vma_start,
-		       (unsigned long long)q.vma_end,
-		       (unsigned long long)q.vma_flags, qok);
-		printf("ROOT hide_lost=@RUNNER@\n");
-		if (waitpid(pid, &status, 0) < 0) {
-			printf("FAIL waitpid errno=%d\n", errno);
-			return 1;
-		}
-		printf("ROOT procpaths child_rc=%d exited=%d code=%d\n",
-		       child_rc, WIFEXITED(status),
-		       WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-		return tr1inj_procpaths_root_ok(rb_size, rb_data, asize, adata,
-						 rb_vmsize, rb_vmdata, avmsize,
-						 avmdata, qok) ? 0 : 1;
-	}
-	close(fd);
-	usleep(100000);
-	if (root_file_report(pid, (unsigned long)req.addr, "maps") != 1 ||
-	    root_file_report(pid, (unsigned long)req.addr, "smaps") != 1) {
-		printf("ROOT raw maps visibility check failed\n");
-		raw_ok = 0;
-	}
-	if (root_numa_report(pid, (unsigned long)req.addr) < 0)
-		printf("ROOT numa_maps unavailable\n");
-	if (exec_mode) {
-		usleep(500000);
-		printf("ROOT exec leaving pid=%d alive for rmmod\n", pid);
-		return 0;
-	}
-	if (unmap_mode) {
-		uint64_t addr = (uint64_t)req.addr;
-		int rc = -1;
-
-		if (write(cmd[1], &addr, sizeof(addr)) != sizeof(addr)) {
-			printf("FAIL unmap addr write errno=%d\n", errno);
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		if (read(ack[0], &rc, sizeof(rc)) != sizeof(rc)) {
-			printf("FAIL unmap ack read\n");
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		close(cmd[1]);
-		close(ack[0]);
-		printf("ROOT unmap ack pid=%d addr=0x%llx rc=%d leaving alive for rmmod\n",
-		       pid, (unsigned long long)addr, rc);
-		return rc == 0 ? 0 : 1;
-	}
-	if (hold_mode) {
-		printf("ROOT hold leaving pid=%d alive for rmmod\n", pid);
-		return 0;
-	}
-	if (waitpid(pid, &status, 0) < 0) {
-		printf("FAIL waitpid errno=%d\n", errno);
-		return 1;
-	}
-	printf("ROOT child status=%d exited=%d code=%d\n", status,
-	       WIFEXITED(status), WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-	return (raw_ok && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 }

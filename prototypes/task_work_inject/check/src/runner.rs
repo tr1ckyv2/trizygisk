@@ -4,54 +4,31 @@
 //!
 //! `tr1inj_runner` owns module lifecycle, sysfs parameter I/O, dmesg
 //! parsing, `/dev/tr1inj` open plus the low-UID ioctl probe, scenario
-//! process launch, output repair for the internal hide_lost placeholder,
-//! and result reporting. The C worker keeps only the scenario logic and
-//! child process interactions.
+//! orchestration, and result reporting. The C side keeps only the target
+//! child body and scenario ioctl wrappers.
 
+use crate::scenario::{self, ScenarioKind};
 use crate::{TEST_PARAMS, check_module};
-use std::ffi::{CStr, c_char, c_int, c_ulong};
+use std::ffi::{CStr, c_char, c_int};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
-/// Linux `_IOWR('T', 1, struct tr1inj_req)` for the 32-byte inject request.
-pub const PROTO_IOC_INJECT: u64 = 0xc0205401;
-
-pub const HIDE_LOST_PLACEHOLDER: &str = "ROOT hide_lost=@RUNNER@";
-
 const MODULE_NAME: &str = "tr1inj_proto";
 const MODULE_PATH: &str = "/tr1inj_proto.ko";
-const WORKER_PATH: &str = "/tr1inj_test";
 const DEVICE_PATH: &str = "/dev/tr1inj";
-const DEVICE_FD_ENV: &str = "TR1INJ_DEV_FD";
-const INJECT_MAGIC: u64 = 0x5452314a4e4a4543;
+pub(crate) const INJECT_MAGIC: u64 = 0x5452314a4e4a4543;
 const EPERM: i32 = 1;
-const F_SETFD: c_int = 2;
-const FD_CLOEXEC: c_int = 1;
-const F_GETFD: c_int = 1;
 
 static PROBE_MARKER: u64 = 0;
 
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Tr1InjReq {
-    pub pid: u32,
-    pub reserved: u32,
-    pub marker_addr: u64,
-    pub magic: u64,
-    pub addr: u64,
-}
-
 unsafe extern "C" {
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn strerror(errnum: c_int) -> *const c_char;
-    fn __errno_location() -> *mut c_int;
 }
 
 fn filter_module_logs(dmesg: &str) -> Vec<&str> {
@@ -69,17 +46,6 @@ fn is_bug_line(line: &str) -> bool {
 
 fn has_bug_line(lines: &[&str]) -> bool {
     lines.iter().any(|line| is_bug_line(line))
-}
-
-fn replace_hide_lost_line(line: &str, lost: i32) -> Option<String> {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    if trimmed != HIDE_LOST_PLACEHOLDER {
-        return None;
-    }
-    Some(format!(
-        "ROOT hide_lost={lost} lost_ok={}",
-        u8::from(lost == 0)
-    ))
 }
 
 fn debug_logs_present(lines: &[&str]) -> bool {
@@ -110,17 +76,6 @@ fn report_rc(label: &str, rc: i32, expected: i32, ok: &mut bool) {
     if rc != expected {
         *ok = false;
     }
-}
-
-fn write_stdout(line: &str) {
-    println!("{line}");
-    let _ = io::stdout().flush();
-}
-
-fn emit_bytes(bytes: &[u8]) {
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(bytes);
-    let _ = out.flush();
 }
 
 fn load_module(path: &str) -> i32 {
@@ -204,14 +159,14 @@ fn read_param(name: &str) -> Result<String, i32> {
         .map_err(|err| err.raw_os_error().unwrap_or(-1))
 }
 
-fn read_lost() -> i32 {
+pub(crate) fn read_lost() -> i32 {
     match fs::read_to_string(param_path("hide_lost")) {
         Ok(value) => value.trim().parse::<i32>().unwrap_or(-1),
         Err(_) => -1,
     }
 }
 
-fn reset_race_params() {
+pub(crate) fn reset_race_params() {
     let _ = write_param("pre_lock_delay_ms", "0");
     let _ = write_param("lock_hold_ms", "0");
     let _ = write_param("post_unlock_delay_ms", "0");
@@ -255,42 +210,17 @@ fn open_device() -> Result<File, i32> {
 }
 
 fn low_uid_probe(file: &File) -> i32 {
-    let mut req = Tr1InjReq {
-        pid: std::process::id(),
-        marker_addr: &PROBE_MARKER as *const u64 as u64,
-        magic: INJECT_MAGIC,
-        ..Default::default()
-    };
-    unsafe {
-        *__errno_location() = 0;
-    }
-    let r = unsafe {
-        ioctl(
-            file.as_raw_fd(),
-            PROTO_IOC_INJECT as c_ulong,
-            &mut req as *mut Tr1InjReq,
-        )
-    };
-    let err = unsafe { *__errno_location() };
+    let marker = &PROBE_MARKER as *const u64 as u64;
+    let (r, err, _) =
+        scenario::ioctl_inject(file.as_raw_fd(), std::process::id(), marker, INJECT_MAGIC);
     let rejected = r != 0 && err == EPERM;
     println!(
         "ROOT low_uid_target r={} errno={} rejected={}",
-        r as i64,
+        r,
         err,
         u8::from(rejected)
     );
     if rejected { 0 } else { 1 }
-}
-
-fn clear_cloexec(fd: RawFd) -> Result<(), i32> {
-    let flags = unsafe { fcntl(fd, F_GETFD) };
-    if flags < 0 {
-        return Err(unsafe { *__errno_location() });
-    }
-    if (flags & FD_CLOEXEC) != 0 && unsafe { fcntl(fd, F_SETFD, flags & !FD_CLOEXEC) } < 0 {
-        return Err(unsafe { *__errno_location() });
-    }
-    Ok(())
 }
 
 fn run_scenario(flag: Option<&str>) -> i32 {
@@ -301,116 +231,33 @@ fn run_scenario(flag: Option<&str>) -> i32 {
     if low_uid_probe(&file) != 0 {
         return 1;
     }
-
-    match flag {
-        Some("--execrace-stale") => {
-            for (name, value) in [
-                ("pre_lock_delay_ms", "900"),
-                ("lock_hold_ms", "0"),
-                ("post_unlock_delay_ms", "0"),
-            ] {
-                if write_param(name, value).is_err() {
-                    return 1;
-                }
-            }
-        }
-        Some("--execrace-cb") => {
-            for (name, value) in [
-                ("pre_lock_delay_ms", "0"),
-                ("lock_hold_ms", "900"),
-                ("post_unlock_delay_ms", "900"),
-            ] {
-                if write_param(name, value).is_err() {
-                    return 1;
-                }
-            }
-        }
-        Some("--failtw") => {
-            if write_force_tw_fail().is_err() {
+    let kind = ScenarioKind::from_flag(flag);
+    if kind == ScenarioKind::ExecRaceStale {
+        for (name, value) in [
+            ("pre_lock_delay_ms", "900"),
+            ("lock_hold_ms", "0"),
+            ("post_unlock_delay_ms", "0"),
+        ] {
+            if write_param(name, value).is_err() {
                 return 1;
             }
         }
-        _ => {}
-    }
-
-    if let Err(code) = clear_cloexec(file.as_raw_fd()) {
-        println!("FAIL fcntl errno={code}");
-        return 1;
-    }
-
-    let mut command = Command::new(WORKER_PATH);
-    if let Some(arg) = flag {
-        command.arg(arg);
-    }
-    command.env(DEVICE_FD_ENV, file.as_raw_fd().to_string());
-    // Only the procpaths scenarios need live output repair for hide_lost.
-    // Other scenarios inherit the console directly so a surviving grandchild
-    // cannot keep the runner blocked on a pipe after the root worker exits.
-    let capture_output = matches!(flag, Some("--procpaths") | Some("--procpaths2"));
-    command.stdout(if capture_output {
-        Stdio::piped()
-    } else {
-        Stdio::inherit()
-    });
-    command.stderr(Stdio::inherit());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            println!("FAIL spawn {WORKER_PATH}: {err}");
-            return 127;
-        }
-    };
-    let race = matches!(flag, Some("--execrace-stale") | Some("--execrace-cb"));
-    let mut reset_done = false;
-    let mut last_lost: Option<i32> = None;
-
-    if capture_output {
-        if let Some(stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(stdout);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(err) => {
-                        eprintln!("FAIL stdout read: {err}");
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf);
-                if race && !reset_done && text.starts_with("ROOT execrace-") {
-                    reset_race_params();
-                    reset_done = true;
-                }
-                let trimmed = text.trim_end_matches(['\r', '\n']);
-                if trimmed == HIDE_LOST_PLACEHOLDER {
-                    let lost = read_lost();
-                    last_lost = Some(lost);
-                    if let Some(line) = replace_hide_lost_line(&text, lost) {
-                        write_stdout(&line);
-                    }
-                } else {
-                    emit_bytes(&buf);
-                }
+    } else if kind == ScenarioKind::ExecRaceCb {
+        for (name, value) in [
+            ("pre_lock_delay_ms", "0"),
+            ("lock_hold_ms", "900"),
+            ("post_unlock_delay_ms", "900"),
+        ] {
+            if write_param(name, value).is_err() {
+                return 1;
             }
         }
+    } else if kind == ScenarioKind::FailTw && write_force_tw_fail().is_err() {
+        return 1;
     }
-
-    let rc = match child.wait() {
-        Ok(status) => shell_status(status),
-        Err(err) => {
-            eprintln!("FAIL waitpid: {err}");
-            1
-        }
-    };
-    if race && !reset_done {
+    let rc = scenario::orchestrate(file.as_raw_fd(), kind);
+    if matches!(kind, ScenarioKind::ExecRaceStale | ScenarioKind::ExecRaceCb) {
         reset_race_params();
-    }
-    if let Some(lost) = last_lost {
-        if lost != 0 && rc == 0 {
-            return 1;
-        }
     }
     rc
 }
@@ -653,11 +500,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inject_ioctl_matches_c_layout() {
-        assert_eq!(PROTO_IOC_INJECT, 0xc0205401);
-        assert_eq!(std::mem::size_of::<Tr1InjReq>(), 32);
-        assert_eq!(std::mem::offset_of!(Tr1InjReq, marker_addr), 8);
-        assert_eq!(std::mem::offset_of!(Tr1InjReq, addr), 24);
+    fn inject_magic_matches_c() {
+        assert_eq!(INJECT_MAGIC, 0x5452314a4e4a4543);
     }
 
     #[test]
@@ -684,22 +528,6 @@ mod tests {
         assert!(has_bug_line(&["[ 1.0] Oops: 0000"]));
         assert!(has_bug_line(&["[ 1.0] Call trace:"]));
         assert!(!has_bug_line(&["[ 1.0] tr1inj_proto: ready"]));
-    }
-
-    #[test]
-    fn hide_lost_placeholder_is_replaced_with_same_format() {
-        assert_eq!(
-            replace_hide_lost_line("ROOT hide_lost=@RUNNER@\r\n", 0).as_deref(),
-            Some("ROOT hide_lost=0 lost_ok=1")
-        );
-        assert_eq!(
-            replace_hide_lost_line("ROOT hide_lost=@RUNNER@\n", 2).as_deref(),
-            Some("ROOT hide_lost=2 lost_ok=0")
-        );
-        assert_eq!(
-            replace_hide_lost_line("ROOT maps injected=0x1 wx=0 rx=1\n", 0),
-            None
-        );
     }
 
     #[test]

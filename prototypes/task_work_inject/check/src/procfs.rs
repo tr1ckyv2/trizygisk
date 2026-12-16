@@ -6,6 +6,10 @@
 //! this module. Pure parser and comparison functions stay public for host
 //! unit tests with sample `/proc` text.
 
+// The `tr1inj_*` C ABI entry points are internal helper calls whose pointer
+// and layout contracts are mirrored by `tr1inj_proc.h` and its static asserts.
+#![allow(clippy::missing_safety_doc)]
+
 use std::ffi::{CStr, c_char, c_int, c_long};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -91,6 +95,38 @@ fn parse_map_line(line: &str) -> Option<(u64, u64, &str)> {
     let start = u64::from_str_radix(start, 16).ok()?;
     let end = u64::from_str_radix(end, 16).ok()?;
     Some((start, end, perms))
+}
+
+pub fn read_statm_file(path: &Path) -> Option<(u64, u64)> {
+    read_proc_text(path).and_then(|text| parse_statm(&text))
+}
+
+pub fn read_status_vm_file(path: &Path) -> Option<(u64, u64)> {
+    read_proc_text(path).and_then(|text| parse_status_vm(&text))
+}
+
+pub fn read_rollup_file(path: &Path) -> Option<RollupVals> {
+    read_proc_text(path).and_then(|text| parse_rollup(&text))
+}
+
+pub fn read_stat_file(path: &Path) -> Option<StatVals> {
+    read_proc_text(path).and_then(|text| parse_stat_selected(&text))
+}
+
+pub fn maps_stats_file(path: &Path) -> Option<(i32, i32)> {
+    read_proc_text(path).map(|text| maps_stats(&text))
+}
+
+pub fn file_line_count_file(path: &Path) -> Option<i32> {
+    read_proc_text(path).map(|text| file_line_count(&text))
+}
+
+pub fn numa_maps_check_file(path: &Path, addr: u64) -> Option<bool> {
+    read_proc_text(path).map(|text| num_maps_present(&text, addr))
+}
+
+pub fn root_file_check_file(path: &Path, injected: u64) -> Option<(i32, i32, i32)> {
+    read_proc_text(path).map(|text| root_map_check_text(&text, injected))
 }
 
 pub fn parse_statm(text: &str) -> Option<(u64, u64)> {
@@ -191,17 +227,17 @@ pub fn compare_rollup_root(base: &RollupVals, after: &RollupVals) -> RollupCompa
 pub fn parse_stat_selected(text: &str) -> Option<StatVals> {
     let rp = text.rfind(')')?;
     let mut vals = StatVals::default();
-    let mut field = 3usize;
     let mut got = 0;
-    for token in text[rp + 1..]
-        .split(|c| c == ' ' || c == '\n')
+    for (offset, token) in text[rp + 1..]
+        .split([' ', '\n'])
         .filter(|token| !token.is_empty())
+        .enumerate()
     {
+        let field = 3 + offset;
         if let Some(idx) = STAT_FIELDS.iter().position(|&wanted| wanted == field) {
             vals.v[idx] = token.parse().unwrap_or(0);
             got += 1;
         }
-        field += 1;
     }
     (got == STAT_FIELD_COUNT).then_some(vals)
 }
@@ -383,6 +419,7 @@ pub fn status_root_visible(base_vmsize: u64, base_vmdata: u64, vmsize: u64, vmda
     vmsize == base_vmsize.wrapping_add(PAGE_KB) && vmdata == base_vmdata
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn procpaths_child_ok(
     base_size: u64,
     base_data: u64,
@@ -397,6 +434,7 @@ pub fn procpaths_child_ok(
     size == base_size && data == base_data && vmsize == base_vmsize && vmdata == base_vmdata && qok
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn procpaths_root_ok(
     base_size: u64,
     base_data: u64,
@@ -424,6 +462,7 @@ pub fn procpaths2_child_ok(
     r_ok && stat_ok && mf_ok && pm_ok && numa_ok && mprotect_ok
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn procpaths2_root_ok(
     child_rc: i32,
     exited: bool,
