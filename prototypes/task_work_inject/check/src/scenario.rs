@@ -310,8 +310,20 @@ fn spawn_child(device_fd: RawFd, modes: ChildModes) -> Result<Child, i32> {
     })
 }
 
+fn check_bin_path() -> std::path::PathBuf {
+    let direct = std::path::PathBuf::from("/tr1inj_check");
+    if direct.exists() {
+        return direct;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tr1inj_check")))
+        .filter(|path| path.exists())
+        .unwrap_or(direct)
+}
+
 fn run_rust_wxcheck(pid: i32, addr: u64) -> i32 {
-    match Command::new("/tr1inj_check")
+    match Command::new(check_bin_path())
         .arg("maps")
         .arg(pid.to_string())
         .arg(format!("{addr:x}"))

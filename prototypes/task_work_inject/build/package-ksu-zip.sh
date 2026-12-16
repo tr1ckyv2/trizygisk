@@ -28,10 +28,15 @@ Options:
                          (default: Stok GKI (Android Common Kernel android16-6.12)).
   --kernel-commit TEXT   Kernel commit shown in README.md (default: -).
   --module-layout CRC    module_layout CRC shown in README.md (default: -).
+  --build-type TYPE      prod (default) or testing (TR1INJ_TESTING=1).
+  --kernel-config FILE   Full .config used for the build; selected
+                         layout-sensitive keys are embedded in WebUI meta.js.
+  --bin NAME=PATH        Executable for webroot/bin/NAME (repeatable), e.g.
+                         tr1inj_runner=dist/bin/tr1inj_runner.
   -h, --help             Show this help.
 
 ZIP contents: module.prop, README.md, customize.sh, preinit/preinit.conf,
-ko/<KMI>/tr1inj_proto.ko.
+ko/<KMI>/tr1inj_proto.ko, webroot/{index.html,style.css,app.js,meta.js,bins}.
 EOF
 }
 
@@ -51,6 +56,10 @@ KO_KMIS=()
 KO_PATHS=()
 REL_KMIS=()
 REL_VALUES=()
+BUILD_TYPE="prod"
+KERNEL_CONFIG=""
+BIN_NAMES=()
+BIN_PATHS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -87,6 +96,26 @@ while [[ $# -gt 0 ]]; do
         --module-layout)
             [[ $# -ge 2 ]] || die "--module-layout requires a value"
             MODULE_LAYOUT="$2"
+            shift 2
+            ;;
+        --build-type)
+            [[ $# -ge 2 ]] || die "--build-type requires a value"
+            BUILD_TYPE="$2"
+            shift 2
+            ;;
+        --kernel-config)
+            [[ $# -ge 2 ]] || die "--kernel-config requires a value"
+            KERNEL_CONFIG="$2"
+            shift 2
+            ;;
+        --bin)
+            [[ $# -ge 2 ]] || die "--bin requires NAME=PATH"
+            spec="$2"
+            [[ "$spec" == *=* ]] || die "--bin needs NAME=PATH: $spec"
+            bin_name="${spec%%=*}"
+            bin_path="${spec#*=}"
+            BIN_NAMES+=("$bin_name")
+            BIN_PATHS+=("$bin_path")
             shift 2
             ;;
         --ko)
@@ -131,8 +160,23 @@ done
     || die "--kernel-commit must be a non-empty single line"
 [[ -n "$MODULE_LAYOUT" && "$MODULE_LAYOUT" != *$'\n'* ]] \
     || die "--module-layout must be a non-empty single line"
+case "$BUILD_TYPE" in
+    prod|testing) ;;
+    *) die "--build-type must be prod or testing: $BUILD_TYPE" ;;
+esac
+[[ -z "$KERNEL_CONFIG" || -f "$KERNEL_CONFIG" ]] \
+    || die "kernel config not found: $KERNEL_CONFIG"
 [[ -f "$TEMPLATE_DIR/README.md.in" && -f "$TEMPLATE_DIR/customize.sh" \
-    && -f "$TEMPLATE_DIR/preinit.conf" ]] || die "packaging templates missing under $TEMPLATE_DIR"
+    && -f "$TEMPLATE_DIR/preinit.conf" && -f "$TEMPLATE_DIR/webroot/index.html" \
+    && -f "$TEMPLATE_DIR/webroot/style.css" && -f "$TEMPLATE_DIR/webroot/app.js" ]] \
+    || die "packaging templates missing under $TEMPLATE_DIR"
+
+for ((i = 0; i < ${#BIN_NAMES[@]}; i++)); do
+    bin_name="${BIN_NAMES[$i]}"
+    bin_path="${BIN_PATHS[$i]}"
+    [[ "$bin_name" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid --bin name: $bin_name"
+    [[ -f "$bin_path" && -s "$bin_path" ]] || die "--bin file missing or empty: $bin_path"
+done
 
 declare -A REL_MAP=()
 for ((i = 0; i < ${#REL_KMIS[@]}; i++)); do
@@ -166,12 +210,26 @@ done
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/tr1inj-ksu.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 STAGE="$TMP/stage"
-mkdir -p "$STAGE/preinit" "$STAGE/ko"
+mkdir -p "$STAGE/preinit" "$STAGE/ko" "$STAGE/webroot"
+cp "$TEMPLATE_DIR/webroot/index.html" "$STAGE/webroot/index.html"
+cp "$TEMPLATE_DIR/webroot/style.css" "$STAGE/webroot/style.css"
+cp "$TEMPLATE_DIR/webroot/app.js" "$STAGE/webroot/app.js"
+chmod 0644 "$STAGE/webroot/index.html" "$STAGE/webroot/style.css" "$STAGE/webroot/app.js"
+
+if [[ ${#BIN_NAMES[@]} -gt 0 ]]; then
+    mkdir -p "$STAGE/webroot/bin"
+    for ((i = 0; i < ${#BIN_NAMES[@]}; i++)); do
+        cp "${BIN_PATHS[$i]}" "$STAGE/webroot/bin/${BIN_NAMES[$i]}"
+        chmod 0755 "$STAGE/webroot/bin/${BIN_NAMES[$i]}"
+    done
+fi
 
 KMIS=""
 RELEASES=""
 CASES="$TMP/cases"
+KMIS_META="$TMP/kmis.tsv"
 : > "$CASES"
+: > "$KMIS_META"
 for ((i = 0; i < ${#KO_KMIS[@]}; i++)); do
     kmi="${KO_KMIS[$i]}"
     path="${KO_PATHS[$i]}"
@@ -184,6 +242,10 @@ for ((i = 0; i < ${#KO_KMIS[@]}; i++)); do
     mkdir -p "$STAGE/ko/$kmi"
     cp "$path" "$STAGE/ko/$kmi/tr1inj_proto.ko"
     chmod 0644 "$STAGE/ko/$kmi/tr1inj_proto.ko"
+    ko_sha="$(sha256sum "$path" | awk '{print $1}')"
+    [[ "$ko_sha" =~ ^[0-9a-f]{64}$ ]] || die "cannot compute sha256 for $path"
+    ko_size="$(wc -c < "$path" | tr -d ' ')"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$kmi" "$rel" "$ko_sha" "$ko_size" "ko/$kmi/tr1inj_proto.ko" >> "$KMIS_META"
 done
 
 cat > "$STAGE/module.prop" <<EOF
@@ -223,12 +285,88 @@ chmod 0755 "$STAGE/customize.sh"
 
 cp "$TEMPLATE_DIR/preinit.conf" "$STAGE/preinit/preinit.conf"
 
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\n'/\\n}"
+    printf '%s' "$s"
+}
+
+CONFIG_KEYS="MODVERSIONS GENDWARFKSYMS GENKSYMS EXTENDED_MODVERSIONS BASIC_MODVERSIONS MODULE_UNLOAD MODULE_FORCE_UNLOAD MODULE_SIG MODULE_SIG_FORCE MODULE_SIG_PROTECT MODULE_SIG_PROTECT_LIST MODULE_SIG_HASH MODULE_SCMVERSION MODULE_SRCVERSION_ALL MODULE_COMPRESS TRIM_UNUSED_KSYMS RUST LIVEPATCH KALLSYMS KALLSYMS_ALL KPROBES TRACEPOINTS EVENT_TRACING FTRACE TRACING FUNCTION_TRACER FTRACE_MCOUNT_RECORD DEBUG_INFO_BTF DEBUG_INFO_BTF_MODULES CFI_CLANG STACKTRACE_BUILD_ID ARCH_USES_CFI_TRAPS MODULE_FORCE_LOAD MODULE_ALLOW_MISSING_NAMESPACE_IMPORTS GENERIC_BUG SYSFS TREE_SRCU BPF_EVENTS JUMP_LABEL HAVE_STATIC_CALL_INLINE KUNIT PRINTK_INDEX CONSTRUCTORS FUNCTION_ERROR_INJECTION DYNAMIC_DEBUG_CORE"
+CONFIG_TSV="$TMP/config.tsv"
+: > "$CONFIG_TSV"
+if [[ -n "$KERNEL_CONFIG" ]]; then
+    awk -v keys="$CONFIG_KEYS" '
+        BEGIN {
+            count = split(keys, names, " ")
+            for (i = 1; i <= count; i++) keep["CONFIG_" names[i]] = 1
+        }
+        /^CONFIG_[A-Za-z0-9_]+=/ {
+            key = $0
+            sub(/=.*/, "", key)
+            if (key in keep) {
+                value = $0
+                sub(/^[^=]*=/, "", value)
+                print key "\t" value
+            }
+        }
+        /^# CONFIG_[A-Za-z0-9_]+ is not set$/ {
+            key = $0
+            sub(/^# /, "", key)
+            sub(/ is not set$/, "", key)
+            if (key in keep) print key "\tn"
+        }
+    ' "$KERNEL_CONFIG" > "$CONFIG_TSV"
+fi
+
+{
+    printf 'window.TR1INJ_META = {\n'
+    printf '  "id": "tr1inj_proto",\n'
+    printf '  "version": "%s",\n' "$(json_escape "$VERSION")"
+    printf '  "buildType": "%s",\n' "$(json_escape "$BUILD_TYPE")"
+    printf '  "kernelSource": "%s",\n' "$(json_escape "$KERNEL_SOURCE")"
+    printf '  "kernelCommit": "%s",\n' "$(json_escape "$KERNEL_COMMIT")"
+    printf '  "moduleLayout": "%s",\n' "$(json_escape "$MODULE_LAYOUT")"
+    printf '  "webuiVersion": 1,\n'
+    printf '  "expectedConfig": {\n'
+    json_count=0
+    while IFS=$'\t' read -r cfg_key cfg_value; do
+        [[ -n "$cfg_key" ]] || continue
+        if [[ "$json_count" -gt 0 ]]; then printf ',\n'; fi
+        printf '    "%s": "%s"' "$(json_escape "$cfg_key")" "$(json_escape "$cfg_value")"
+        json_count=$((json_count + 1))
+    done < "$CONFIG_TSV"
+    if [[ "$json_count" -gt 0 ]]; then printf '\n'; fi
+    printf '  },\n'
+    printf '  "kmis": [\n'
+    kmi_count=0
+    while IFS=$'\t' read -r m_kmi m_rel m_sha m_size m_path; do
+        [[ -n "$m_kmi" ]] || continue
+        if [[ "$kmi_count" -gt 0 ]]; then printf ',\n'; fi
+        printf '    {"kmi": "%s", "release": "%s", "sha256": "%s", "size": %s, "koPath": "%s"}' \
+            "$(json_escape "$m_kmi")" "$(json_escape "$m_rel")" "$(json_escape "$m_sha")" \
+            "$m_size" "$(json_escape "$m_path")"
+        kmi_count=$((kmi_count + 1))
+    done < "$KMIS_META"
+    if [[ "$kmi_count" -gt 0 ]]; then printf '\n'; fi
+    printf '  ]\n'
+    printf '};\n'
+} > "$STAGE/webroot/meta.js"
+chmod 0644 "$STAGE/webroot/meta.js"
+
 mkdir -p "$(dirname "$OUT")"
 OUT_ABS="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 rm -f "$OUT_ABS"
-ZIP_FILES=(README.md customize.sh module.prop preinit/preinit.conf)
+ZIP_FILES=(README.md customize.sh module.prop preinit/preinit.conf \
+    webroot/index.html webroot/style.css webroot/app.js webroot/meta.js)
 for ((i = 0; i < ${#KO_KMIS[@]}; i++)); do
     ZIP_FILES+=("ko/${KO_KMIS[$i]}/tr1inj_proto.ko")
+done
+for ((i = 0; i < ${#BIN_NAMES[@]}; i++)); do
+    ZIP_FILES+=("webroot/bin/${BIN_NAMES[$i]}")
 done
 (
     cd "$STAGE"

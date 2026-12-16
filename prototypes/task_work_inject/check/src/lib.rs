@@ -58,6 +58,23 @@ pub fn check_maps(pid: &str, addr: u64) -> Result<bool, String> {
     Ok(false)
 }
 
+pub fn describe_layout(path: &str) -> Result<bool, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let parsed = module_check::parse_module(&bytes)?;
+    let layout = parsed.versions.get("module_layout").copied();
+    match layout {
+        Some(crc) => println!(
+            "RUST_LAYOUT path={path} vermagic={} module_layout=0x{crc:08x} versions={}",
+            parsed.vermagic, parsed.versions_entries
+        ),
+        None => println!(
+            "RUST_LAYOUT path={path} vermagic={} module_layout=missing versions={}",
+            parsed.vermagic, parsed.versions_entries
+        ),
+    }
+    Ok(layout.is_some())
+}
+
 pub fn check_module(path: &str) -> Result<bool, String> {
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);

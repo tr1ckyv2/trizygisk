@@ -5,7 +5,7 @@
 use std::env;
 use std::process::ExitCode;
 
-use tr1inj_check::{check_maps, check_module};
+use tr1inj_check::{check_maps, check_module, describe_layout};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -14,7 +14,10 @@ fn main() -> ExitCode {
             .map_err(|e| format!("bad address {}: {e}", args[3]))
             .and_then(|addr| check_maps(&args[2], addr)),
         Some("module") if args.len() == 3 => check_module(&args[2]),
-        _ => Err("usage: tr1inj_check maps <pid> <hexaddr> | module <ko>".to_string()),
+        Some("layout") if args.len() == 3 => describe_layout(&args[2]),
+        _ => {
+            Err("usage: tr1inj_check maps <pid> <hexaddr> | module <ko> | layout <ko>".to_string())
+        }
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,

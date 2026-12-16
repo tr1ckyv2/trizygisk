@@ -6,7 +6,7 @@ use std::env;
 use std::process::ExitCode;
 
 use tr1inj_check::child::exec_child;
-use tr1inj_check::runner::{run_debug, run_prod_smoke, run_suite};
+use tr1inj_check::runner::{run_debug, run_device_smoke, run_prod_smoke, run_suite};
 
 fn main() -> ExitCode {
     let mode = env::args().nth(1).unwrap_or_else(|| "suite".to_string());
@@ -18,8 +18,9 @@ fn main() -> ExitCode {
         "suite" => run_suite(),
         "prod-smoke" => run_prod_smoke(),
         "debug" => run_debug(),
+        "device-smoke" => run_device_smoke(),
         _ => {
-            eprintln!("usage: tr1inj_runner [suite|prod-smoke|debug]");
+            eprintln!("usage: tr1inj_runner [suite|prod-smoke|debug|device-smoke]");
             2
         }
     };

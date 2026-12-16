@@ -39,7 +39,52 @@ sonraki açılışta yüklenir.
   dosyasını `preinit/kmod/` altına kopyalar.
 - `preinit/preinit.conf` — `insmod? kmod/tr1inj_proto.ko` ile modülü yükler;
   yükleme başarısız olsa bile açılışı engellemez.
+- `webroot/` — KernelSU/KazeSU modül **WebUI**'si (`index.html`, `style.css`,
+  `app.js`, paketleme sırasında üretilen `meta.js`). Tamamen çevrimdışıdır;
+  harici CDN, yazı tipi veya internet kullanmaz.
+- `webroot/bin/` — statik `aarch64` (musl) test ikilileri: `tr1inj_runner` ve
+  `tr1inj_check` (paketleme sırasında eklenir).
 - `README.md` — bu dosya.
+
+## WebUI nasıl açılır?
+
+Kurulumdan sonra KernelSU/KazeSU yöneticisinde **Modules** listesinde
+`tr1inj_proto` kartını açın ve **WebUI** düğmesine dokunun. Sayfa açılır açılmaz
+tüm teşhisleri kendi kendine çalıştırır; modül yüklü değilse bile açılır ve
+`module_layout` / `dmesg` hatalarını gösterir:
+
+- `uname -r` ile ZIP'in beklediği release karşılaştırması,
+- modül yüklü mü (`/proc/modules`, `lsmod`, `/sys/module/tr1inj_proto`,
+  `/dev/tr1inj`),
+- modül dosyalarının varlığı ve SHA-256'sı, `preinit.conf` içeriği,
+- `dmesg` içinde `tr1inj_proto`, `module_layout`, `version magic`,
+  `Unknown symbol`, `disagrees`, `module verification` satırları,
+- cihazın `/proc/config.gz` ayarlarının ZIP'in derlendiği ayarlarla
+  karşılaştırması (varsa),
+- cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC'si (varsa),
+- modül yüklüyse güvenli fonksiyonel testler: `tr1inj_runner device-smoke`
+  (Normal, ProcPaths, ProcPaths2; fork edilen çocuk süreçler çıkar, kalıcı
+  değişiklik bırakmaz, modülü kaldırmaz, `dmesg` temizlemez).
+
+Her adım için **GEÇTİ / KALDI / UYARI / ATLANDI** ve kısa açıklama görünür.
+Sayfadaki **Copy log** düğmesi tam log metnini panoya kopyalar; **Log'u kaydet**
+düğmesi aynı metni indirir ve cihazda
+`/data/adb/modules/tr1inj_proto/last-report.log` dosyasına yazar. Log; çekirdek
+sürümü, modül durumu, tüm test sonuçları ve hata satırlarını içerir. Modül
+henüz yüklenmiyorsa WebUI'daki **insmod dene** düğmesi yüklemeyi bir kez dener
+ve `dmesg` çıktısını loga ekler (modül zaten yüklüyse düğme kapalıdır).
+
+### Fonksiyonel testler ve `TR1INJ_TESTING`
+
+Bu ZIP normalde **prod** modüldür. Prod modülde test parametreleri
+(`force_tw_fail`, `pre_lock_delay_ms`, `lock_hold_ms`, `post_unlock_delay_ms`)
+yoktur; WebUI prod build ile uyumlu `Normal`, `ProcPaths` ve `ProcPaths2`
+akışlarını dener. `TR1INJ_TESTING=1` gerektiren diğer senaryolar
+(`--failtw`, `--execrace-stale`, `--execrace-cb`, `--hold`, `--unmap`,
+`--exec`) bu ZIP'te çalıştırılmaz. Test build'i için workflow'da
+`module_type=testing` seçin veya `build-module.sh --testing` ile derleyip
+ZIP'i `package-ksu-zip.sh --build-type testing` ile paketleyin; WebUI build
+türünü parametre adımında ve meta bilgisinde gösterir.
 
 ## Yükleme yöntemi
 
@@ -115,3 +160,12 @@ olur veya bekler; yeniden başlatma temiz kaldırır.
   sembol kullanımı yüklemeyi engelleyebilir.
 - Prototip yalnızca araştırma amaçlıdır; günlük kullanım için hazır bir
   enjeksiyon aracı veya Zygisk alternatifi değildir.
+- WebUI teşhisleri ve `device-smoke` cihazda gerçek çekirdek üzerinde çalışır;
+  WebUI'nin kendisi cihazda denenmeden önce yalnızca paketleme testleri,
+  statik `aarch64` derleme ve tarayıcıda köprü taklidiyle sınanmıştır.
+- Modül yüklü değilken fonksiyonel testler **ATLANDI** olarak işaretlenir;
+  yalnızca teşhis adımları çalışır. `tr1inj_runner` ikilileri ZIP'e eklenmezse
+  (eski paketleme) fonksiyonel adım yine ATLANDI olur.
+- `insmod dene` yalnızca root kabuğunda `insmod` komutu varsa çalışır; KernelSU
+  `preinit` dışında yükleme başarısız olursa cihazda kalıcı bir değişiklik
+  bırakmaz.

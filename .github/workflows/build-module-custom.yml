@@ -28,6 +28,14 @@ on:
         required: false
         default: gki_defconfig
         type: string
+      module_type:
+        description: Module build type; testing enables TR1INJ_TESTING=1 test-only parameters
+        required: false
+        default: prod
+        type: choice
+        options:
+          - prod
+          - testing
 
 permissions:
   contents: read
@@ -42,15 +50,28 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
 
       - name: Build tr1inj_module_check
         run: cargo build --locked --release -p tr1inj-check --bin tr1inj_module_check
+
+      - name: Build device test binaries
+        run: bash prototypes/task_work_inject/build/build-device-bins.sh --out dist/bin
 
       - name: Upload verifier
         uses: actions/upload-artifact@v4
         with:
           name: tr1inj_module_check
           path: target/release/tr1inj_module_check
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload device test binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj-device-bin
+          path: dist/bin/
           if-no-files-found: error
           retention-days: 1
 
@@ -67,6 +88,7 @@ jobs:
       CUSTOM_COMMIT: ${{ inputs.kernel_commit }}
       CUSTOM_RELEASE: ${{ inputs.kernel_release || '6.12.97-android16-7-g49288a0ab172-dirty-4k' }}
       DEFCONFIG: ${{ inputs.defconfig || 'gki_defconfig' }}
+      MODULE_TYPE: ${{ inputs.module_type || 'prod' }}
     outputs:
       short_sha: ${{ steps.meta.outputs.short_sha }}
       resolved_commit: ${{ steps.resolve.outputs.resolved_commit }}
@@ -130,18 +152,27 @@ jobs:
           set -euo pipefail
           export TR1INJ_MODULE_CHECK="$PWD/verifier/tr1inj_module_check"
           export TR1INJ_SKIP_BTF=1
-          bash prototypes/task_work_inject/build/build-module.sh \
-            --kdir /tmp/tr1inj-custom/kdir \
-            --release "$CUSTOM_RELEASE" \
-            --symvers /tmp/tr1inj-custom/kdir/Module.symvers \
-            --kmi /tmp/tr1inj-custom/src/gki/aarch64/symbols \
-            --out dist/ko \
-            --jobs "$(nproc)" 2>&1 | tee /tmp/tr1inj-verify.log
+          build_args=(
+            --kdir /tmp/tr1inj-custom/kdir
+            --release "$CUSTOM_RELEASE"
+            --symvers /tmp/tr1inj-custom/kdir/Module.symvers
+            --kmi /tmp/tr1inj-custom/src/gki/aarch64/symbols
+            --out dist/ko
+            --jobs "$(nproc)"
+          )
+          if [ "$MODULE_TYPE" = "testing" ]; then
+            build_args+=(--testing)
+          fi
+          bash prototypes/task_work_inject/build/build-module.sh "${build_args[@]}" \
+            2>&1 | tee /tmp/tr1inj-verify.log
+          mkdir -p dist/ko
+          cp /tmp/tr1inj-custom/kdir/.config dist/ko/kernel.config
           {
             echo "## Custom kernel module verification"
             echo ""
             echo "- Source: \`${CUSTOM_REPO}\` @ \`${{ steps.resolve.outputs.resolved_commit }}\` (${CUSTOM_REF})"
             echo "- Release: \`${CUSTOM_RELEASE}\`"
+            echo "- Build type: \`${MODULE_TYPE}\`"
             echo "- Tree module_layout CRC: \`${{ steps.resolve.outputs.module_layout }}\`"
             echo ""
             echo '```text'
@@ -153,7 +184,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tr1inj_proto-ko-custom-${{ steps.meta.outputs.short_sha }}
-          path: dist/ko/tr1inj_proto.ko
+          path: |
+            dist/ko/tr1inj_proto.ko
+            dist/ko/kernel.config
           if-no-files-found: error
           retention-days: 7
 
@@ -165,6 +198,7 @@ jobs:
       CUSTOM_REPO: ${{ inputs.kernel_repo || 'Dodge-CLO/android_kernel_oneplus_sm8750' }}
       CUSTOM_REF: ${{ inputs.kernel_ref || 'celerity-6.12' }}
       CUSTOM_RELEASE: ${{ inputs.kernel_release || '6.12.97-android16-7-g49288a0ab172-dirty-4k' }}
+      MODULE_TYPE: ${{ inputs.module_type || 'prod' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -174,6 +208,12 @@ jobs:
         with:
           name: tr1inj_proto-ko-custom-${{ needs.build.outputs.short_sha }}
           path: dist/ko
+
+      - name: Download device test binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj-device-bin
+          path: dist/bin
 
       - name: Package KernelSU ZIP
         run: |
@@ -186,6 +226,10 @@ jobs:
             --kernel-source "${CUSTOM_REPO}@${CUSTOM_REF}" \
             --kernel-commit "${{ needs.build.outputs.resolved_commit }}" \
             --module-layout "${{ needs.build.outputs.module_layout }}" \
+            --build-type "$MODULE_TYPE" \
+            --kernel-config dist/ko/kernel.config \
+            --bin "tr1inj_runner=dist/bin/tr1inj_runner" \
+            --bin "tr1inj_check=dist/bin/tr1inj_check" \
             --description "Experimental tr1inj kernel-module prototype for ${CUSTOM_REPO}@${CUSTOM_REF} (not a Zygisk module)." \
             --out "dist/tr1inj_proto-ksu-custom-${short_sha}.zip"
 

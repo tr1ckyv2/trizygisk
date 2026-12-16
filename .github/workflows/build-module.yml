@@ -35,15 +35,28 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
 
       - name: Build tr1inj_module_check
         run: cargo build --locked --release -p tr1inj-check --bin tr1inj_module_check
+
+      - name: Build device test binaries
+        run: bash prototypes/task_work_inject/build/build-device-bins.sh --out dist/bin
 
       - name: Upload verifier
         uses: actions/upload-artifact@v4
         with:
           name: tr1inj_module_check
           path: target/release/tr1inj_module_check
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload device test binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj-device-bin
+          path: dist/bin/
           if-no-files-found: error
           retention-days: 1
 
@@ -110,11 +123,23 @@ jobs:
             --out dist/ko \
             --jobs 2
 
+      - name: Export kernel config and module_layout
+        run: |
+          set -euo pipefail
+          mkdir -p dist/ko
+          cp /tmp/tr1inj-gki/kdir/.config dist/ko/kernel.config 2>/dev/null || true
+          awk -F'\t' '$2 == "module_layout" { print $1; exit }' \
+            /tmp/tr1inj-gki/artifacts/kernel_aarch64_Module.symvers \
+            > dist/ko/module_layout.txt
+
       - name: Upload verified module
         uses: actions/upload-artifact@v4
         with:
           name: tr1inj_proto-ko-${{ steps.meta.outputs.short_sha }}
-          path: dist/ko/tr1inj_proto.ko
+          path: |
+            dist/ko/tr1inj_proto.ko
+            dist/ko/kernel.config
+            dist/ko/module_layout.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -134,14 +159,31 @@ jobs:
           name: tr1inj_proto-ko-${{ needs.build.outputs.short_sha }}
           path: dist/ko
 
+      - name: Download device test binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj-device-bin
+          path: dist/bin
+
       - name: Package KernelSU ZIP
         run: |
           set -euo pipefail
           short_sha="${{ needs.build.outputs.short_sha }}"
+          layout="$(cat dist/ko/module_layout.txt 2>/dev/null || true)"
+          [[ -n "$layout" ]] || layout="-"
+          cfg_args=()
+          if [ -f dist/ko/kernel.config ]; then
+            cfg_args+=(--kernel-config dist/ko/kernel.config)
+          fi
           bash prototypes/task_work_inject/build/package-ksu-zip.sh \
             --version "$short_sha" \
             --ko "android16-6.12=dist/ko/tr1inj_proto.ko" \
             --release "android16-6.12=$RELEASE" \
+            --module-layout "$layout" \
+            --build-type prod \
+            "${cfg_args[@]}" \
+            --bin "tr1inj_runner=dist/bin/tr1inj_runner" \
+            --bin "tr1inj_check=dist/bin/tr1inj_check" \
             --out "dist/tr1inj_proto-ksu-${short_sha}.zip"
 
       - name: Upload KernelSU ZIP

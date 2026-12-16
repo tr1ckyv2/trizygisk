@@ -24,5 +24,14 @@ if [ -r /sys/module/module/parameters/sig_enforce ] \
     ui_print "! tr1inj_proto: sig_enforce=Y; imzasiz modul cekirdek tarafindan reddedilebilir."
 fi
 
+# WebUI test binaries must be executable. KernelSU sets webroot permissions
+# itself; only the executable bit on webroot/bin/* is adjusted here.
+if [ -d "$MODPATH/webroot/bin" ]; then
+    for tr1inj_bin in "$MODPATH/webroot/bin/"*; do
+        [ -f "$tr1inj_bin" ] && chmod 0755 "$tr1inj_bin" 2>/dev/null || true
+    done
+fi
+
 ui_print "- tr1inj_proto: $tr1inj_kmi modulu preinit icin hazirlandi (sonraki acilista yuklenir)."
+ui_print "- tr1inj_proto: WebUI hazir; KernelSU/KazeSU modul kartindan 'WebUI' ile acin."
 ui_print "- Not: Bu modul tek basina enjeksiyon yapmaz; ZIP icindeki README.md dosyasini okuyun."

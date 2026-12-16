@@ -89,11 +89,26 @@ fn load_module(path: &str) -> i32 {
     }
 }
 
-fn unload_module() -> i32 {
-    match Command::new("/bin/busybox")
-        .args(["rmmod", MODULE_NAME])
-        .status()
+fn run_tool(args: &[&str]) -> std::io::Result<ExitStatus> {
+    if Path::new("/bin/busybox").exists()
+        && let Ok(status) = Command::new("/bin/busybox").args(args).status()
     {
+        return Ok(status);
+    }
+    if let Ok(status) = Command::new("busybox").args(args).status() {
+        return Ok(status);
+    }
+    let Some((program, rest)) = args.split_first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty command",
+        ));
+    };
+    Command::new(program).args(rest).status()
+}
+
+fn unload_module() -> i32 {
+    match run_tool(&["rmmod", MODULE_NAME]) {
         Ok(status) => shell_status(status),
         Err(err) => {
             eprintln!("FAIL rmmod: {err}");
@@ -113,9 +128,7 @@ fn create_device_node() {
     let Some((major, minor)) = dev.split_once(':') else {
         return;
     };
-    let _ = Command::new("/bin/busybox")
-        .args(["mknod", DEVICE_PATH, "c", major, minor])
-        .status();
+    let _ = run_tool(&["mknod", DEVICE_PATH, "c", major, minor]);
 }
 
 fn write_param(name: &str, value: &str) -> Result<(), i32> {
@@ -174,18 +187,58 @@ pub(crate) fn reset_race_params() {
 }
 
 fn clear_dmesg() {
-    let _ = Command::new("/bin/busybox")
+    if Path::new("/bin/busybox").exists() {
+        let _ = Command::new("/bin/busybox")
+            .args(["dmesg", "-c"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return;
+    }
+    if let Ok(status) = Command::new("busybox")
         .args(["dmesg", "-c"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        && status.success()
+    {
+        return;
+    }
+    let _ = Command::new("dmesg")
+        .arg("-c")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 }
 
 fn read_dmesg() -> String {
-    match Command::new("/bin/busybox").arg("dmesg").output() {
-        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
-        Err(_) => String::new(),
+    for program in ["busybox", "dmesg"] {
+        let mut command = if program == "busybox" {
+            let mut c = Command::new("/bin/busybox");
+            c.arg("dmesg");
+            c
+        } else {
+            Command::new(program)
+        };
+        if let Ok(output) = command.output()
+            && (output.status.success() || !output.stdout.is_empty())
+        {
+            return String::from_utf8_lossy(&output.stdout).into_owned();
+        }
     }
+    for program in ["busybox", "dmesg"] {
+        let output = if program == "busybox" {
+            Command::new("busybox").arg("dmesg").output()
+        } else {
+            Command::new("dmesg").output()
+        };
+        if let Ok(output) = output
+            && (output.status.success() || !output.stdout.is_empty())
+        {
+            return String::from_utf8_lossy(&output.stdout).into_owned();
+        }
+    }
+    String::new()
 }
 
 fn strerror_string(errnum: i32) -> String {
@@ -445,6 +498,118 @@ pub fn run_prod_smoke() -> i32 {
     if !check_dmesg_clean(&read_dmesg()) {
         ok = false;
     }
+    println!("=== DONE ===");
+    if ok { 0 } else { 1 }
+}
+
+fn module_loaded() -> bool {
+    fs::read_to_string("/proc/modules")
+        .map(|text| {
+            text.lines()
+                .any(|line| line.split_whitespace().next() == Some(MODULE_NAME))
+        })
+        .unwrap_or(false)
+}
+
+fn new_dmesg_lines<'a>(before: &str, after: &'a str) -> Vec<&'a str> {
+    let prior: std::collections::HashSet<&str> = before.lines().collect();
+    after
+        .lines()
+        .filter(|line| !prior.contains(*line))
+        .collect()
+}
+
+/// Device smoke test for an already-loaded module.
+///
+/// This path does not clear dmesg, does not load or unload the module, and
+/// runs only the scenarios that the production build supports. It is safe to
+/// run from the KernelSU WebUI and leaves no persistent state behind.
+pub fn run_device_smoke() -> i32 {
+    let mut ok = true;
+    if !module_loaded() {
+        println!("FAIL module {MODULE_NAME} is not loaded (/proc/modules)");
+        return 1;
+    }
+    println!("MODULE_LOADED=1");
+
+    let ko_path = std::env::var("TR1INJ_MODULE_PATH").unwrap_or_else(|_| {
+        "/data/adb/modules/tr1inj_proto/ko/android16-6.12/tr1inj_proto.ko".to_string()
+    });
+    let test_param_present = TEST_PARAMS
+        .iter()
+        .any(|name| Path::new(&param_path(name)).exists());
+    println!("test_param_present={}", u8::from(test_param_present));
+    match check_module(&ko_path) {
+        Ok(passed) => {
+            println!(
+                "module_file_check={}",
+                if passed { "ok" } else { "mismatch" }
+            );
+            if !passed && !test_param_present {
+                println!("FAIL production module params/debug check failed");
+                ok = false;
+            }
+        }
+        Err(err) => {
+            println!("FAIL module file check: {err}");
+            ok = false;
+        }
+    }
+    print_debug_param("N", &mut ok);
+
+    create_device_node();
+    if !Path::new(DEVICE_PATH).exists() {
+        println!("FAIL {DEVICE_PATH} missing after mknod attempt");
+        return 1;
+    }
+    if let Err(_code) = open_device() {
+        ok = false;
+    }
+
+    let dmesg_before = read_dmesg();
+    let bug_before = dmesg_before
+        .lines()
+        .filter(|line| is_bug_line(line))
+        .count();
+
+    let scenarios: [(&str, Option<&str>); 3] = [
+        ("device_test_rc", None),
+        ("device_procpaths_rc", Some("--procpaths")),
+        ("device_procpaths2_rc", Some("--procpaths2")),
+    ];
+    for (label, flag) in scenarios {
+        let rc = run_scenario(flag);
+        report_rc(label, rc, 0, &mut ok);
+    }
+
+    let lost = read_lost();
+    println!("ROOT hide_lost={lost} lost_ok={}", u8::from(lost == 0));
+    if lost != 0 {
+        ok = false;
+    }
+
+    let dmesg_after = read_dmesg();
+    let new_lines = new_dmesg_lines(&dmesg_before, &dmesg_after);
+    let bug_after = dmesg_after.lines().filter(|line| is_bug_line(line)).count();
+    if bug_after > bug_before {
+        println!("FAIL new kernel error lines in dmesg:");
+        for line in new_lines.iter().filter(|line| is_bug_line(line)).take(20) {
+            println!("{line}");
+        }
+        ok = false;
+    }
+    let module_logs: Vec<&str> = new_lines
+        .iter()
+        .copied()
+        .filter(|line| line.contains("tr1inj_proto:"))
+        .collect();
+    if !module_logs.is_empty() {
+        println!("=== NEW MODULE LOGS ===");
+        for line in module_logs {
+            println!("{line}");
+        }
+    }
+
     println!("=== DONE ===");
     if ok { 0 } else { 1 }
 }

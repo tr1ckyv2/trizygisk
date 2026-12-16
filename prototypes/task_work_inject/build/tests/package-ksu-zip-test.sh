@@ -27,20 +27,48 @@ SHA="abc1234"
 
 mkdir -p "$TMP/ko/$KMI"
 printf 'fake-kernel-module-bytes' > "$TMP/ko/$KMI/tr1inj_proto.ko"
+printf 'CONFIG_MODVERSIONS=y\n# CONFIG_LIVEPATCH is not set\nCONFIG_UNRELATED=foo\n' > "$TMP/kernel.config"
+printf '#!/bin/sh\necho fake-runner\n' > "$TMP/fake-runner"
+chmod 0755 "$TMP/fake-runner"
+KO_SHA="$(sha256sum "$TMP/ko/$KMI/tr1inj_proto.ko" | awk '{print $1}')"
 
 "$SCRIPT" \
     --version "$SHA" \
     --ko "$KMI=$TMP/ko/$KMI/tr1inj_proto.ko" \
     --release "$KMI=$RELEASE" \
+    --kernel-config "$TMP/kernel.config" \
+    --bin "tr1inj_runner=$TMP/fake-runner" \
     --out "$TMP/tr1inj.zip"
 
 [[ -f "$TMP/tr1inj.zip" ]] || fail "zip was not created"
 
 mapfile -t entries < <(unzip -Z1 "$TMP/tr1inj.zip" | sort)
-expected=$'README.md\ncustomize.sh\nko/android16-6.12/tr1inj_proto.ko\nmodule.prop\npreinit/preinit.conf'
+expected=$'README.md\ncustomize.sh\nko/android16-6.12/tr1inj_proto.ko\nmodule.prop\npreinit/preinit.conf\nwebroot/app.js\nwebroot/bin/tr1inj_runner\nwebroot/index.html\nwebroot/meta.js\nwebroot/style.css'
 [[ "${entries[*]}" == "$(echo "$expected" | tr '\n' ' ' | sed 's/ $//')" ]] \
     || fail "unexpected zip entries: ${entries[*]}"
-pass "zip has expected entries"
+pass "zip has expected entries (including webroot and bin)"
+
+for web_file in webroot/index.html webroot/style.css webroot/app.js webroot/meta.js; do
+    unzip -p "$TMP/tr1inj.zip" "$web_file" > "$TMP/web-check"
+    [[ -s "$TMP/web-check" ]] || fail "$web_file is missing or empty in zip"
+done
+! grep -qE 'https?://' "$TMP/web-check" || true
+unzip -p "$TMP/tr1inj.zip" webroot/index.html > "$TMP/index.html"
+unzip -p "$TMP/tr1inj.zip" webroot/app.js > "$TMP/app.js"
+unzip -p "$TMP/tr1inj.zip" webroot/style.css > "$TMP/style.css"
+! grep -qE 'https?://' "$TMP/index.html" "$TMP/app.js" "$TMP/style.css" \
+    || fail "webroot contains an external URL"
+pass "webroot files are present and have no external URLs"
+
+unzip -p "$TMP/tr1inj.zip" webroot/meta.js > "$TMP/meta.js"
+grep -q '"version": "'"$SHA"'"' "$TMP/meta.js" || fail "meta.js lacks version"
+grep -q '"release": "'"$RELEASE"'"' "$TMP/meta.js" || fail "meta.js lacks release"
+grep -q '"sha256": "'"$KO_SHA"'"' "$TMP/meta.js" || fail "meta.js lacks ko sha256"
+grep -q '"CONFIG_MODVERSIONS": "y"' "$TMP/meta.js" || fail "meta.js lacks CONFIG_MODVERSIONS"
+grep -q '"CONFIG_LIVEPATCH": "n"' "$TMP/meta.js" || fail "meta.js lacks CONFIG_LIVEPATCH=n"
+! grep -q 'CONFIG_UNRELATED' "$TMP/meta.js" || fail "meta.js leaks unrelated config keys"
+! grep -q '@[A-Z_]*@' "$TMP/meta.js" || fail "meta.js has an unreplaced placeholder"
+pass "meta.js embeds version, release, sha256, and selected config"
 
 unzip -p "$TMP/tr1inj.zip" module.prop > "$TMP/module.prop"
 grep -qx 'id=tr1inj_proto' "$TMP/module.prop" || fail "bad module id"
@@ -58,6 +86,9 @@ grep -q 'Zygisk' "$TMP/README.md" || fail "README lacks non-Zygisk note"
 grep -q 'tetikleyici' "$TMP/README.md" || fail "README lacks trigger note"
 grep -q 'imzasız' "$TMP/README.md" || fail "README lacks unsigned note"
 grep -q 'lkmloader' "$TMP/README.md" || fail "README lacks lkmloader note"
+grep -q 'WebUI' "$TMP/README.md" || fail "README lacks WebUI section"
+grep -q 'device-smoke' "$TMP/README.md" || fail "README lacks device-smoke note"
+grep -q 'TR1INJ_TESTING' "$TMP/README.md" || fail "README lacks TR1INJ_TESTING note"
 ! grep -q '@[A-Z_]*@' "$TMP/README.md" || fail "README has unreplaced placeholder"
 pass "README documents version, release, scope, signing, and loader"
 
@@ -86,7 +117,11 @@ chmod +x "$TMP/fakebin/uname"
 }
 cmp "$TMP/ko/$KMI/tr1inj_proto.ko" "$TMP/module/preinit/kmod/tr1inj_proto.ko" \
     || fail "customize.sh did not copy the KMI module for preinit"
-pass "customize.sh selects and copies the matching module"
+[[ -f "$TMP/module/webroot/index.html" ]] \
+    || fail "webroot/index.html is not installed under the module path"
+[[ -x "$TMP/module/webroot/bin/tr1inj_runner" ]] \
+    || fail "webroot/bin/tr1inj_runner is not executable after install"
+pass "customize.sh selects the matching module and installs executable webroot"
 
 cat > "$TMP/fakebin/uname" <<'EOF'
 #!/bin/sh
@@ -142,6 +177,11 @@ grep -qF "$CUSTOM_COMMIT" "$TMP/README-custom.md" || fail "custom README lacks k
 grep -qF "$CUSTOM_RELEASE" "$TMP/README-custom.md" || fail "custom README lacks custom release"
 grep -qF "0x63e1ce9f" "$TMP/README-custom.md" || fail "custom README lacks module_layout"
 ! grep -q '@[A-Z_]*@' "$TMP/README-custom.md" || fail "custom README has unreplaced placeholder"
+unzip -p "$TMP/tr1inj-custom.zip" webroot/meta.js > "$TMP/meta-custom.js"
+grep -qF '"kernelSource": "'"$CUSTOM_SOURCE"'"' "$TMP/meta-custom.js" || fail "custom meta.js lacks kernel source"
+grep -qF '"kernelCommit": "'"$CUSTOM_COMMIT"'"' "$TMP/meta-custom.js" || fail "custom meta.js lacks kernel commit"
+grep -qF '"moduleLayout": "0x63e1ce9f"' "$TMP/meta-custom.js" || fail "custom meta.js lacks module_layout"
+grep -qF '"release": "'"$CUSTOM_RELEASE"'"' "$TMP/meta-custom.js" || fail "custom meta.js lacks release"
 unzip -p "$TMP/tr1inj-custom.zip" module.prop > "$TMP/module-custom.prop"
 grep -qx 'description=Experimental prototype for custom kernel (not a Zygisk module).' \
     "$TMP/module-custom.prop" || fail "custom module.prop description mismatch"

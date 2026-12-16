@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>tr1inj_proto WebUI</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="app">
+  <header class="top">
+    <div class="title-row">
+      <h1>tr1inj_proto</h1>
+      <span id="version-badge" class="badge">…</span>
+    </div>
+    <p class="sub">Kendi kendine teşhis ve test WebUI'si (çevrimdışı)</p>
+    <div id="summary" class="summary loading">
+      <span id="summary-dot" class="dot"></span>
+      <span id="summary-text">Hazırlanıyor…</span>
+    </div>
+  </header>
+
+  <section class="card meta-card" aria-label="Modül bilgileri">
+    <div class="meta-grid">
+      <div><span class="k">Çekirdek release</span><span id="m-kernel" class="v">-</span></div>
+      <div><span class="k">ZIP'in beklediği release</span><span id="m-release" class="v">-</span></div>
+      <div><span class="k">Modül durumu</span><span id="m-module" class="v">-</span></div>
+      <div><span class="k">Çekirdek kaynağı</span><span id="m-source" class="v">-</span></div>
+      <div><span class="k">Çekirdek commit</span><span id="m-commit" class="v">-</span></div>
+      <div><span class="k">module_layout CRC</span><span id="m-layout" class="v">-</span></div>
+      <div><span class="k">Modül build türü</span><span id="m-build" class="v">-</span></div>
+      <div><span class="k">Kurulum dizini</span><span id="m-dir" class="v">-</span></div>
+    </div>
+  </section>
+
+  <section class="actions" aria-label="Eylemler">
+    <button id="btn-run" class="btn primary" type="button">Testleri yeniden çalıştır</button>
+    <button id="btn-insmod" class="btn" type="button">insmod dene</button>
+    <button id="btn-copy" class="btn" type="button" disabled>Copy log</button>
+    <button id="btn-save" class="btn" type="button" disabled>Log'u kaydet</button>
+  </section>
+  <p id="action-note" class="note" role="status"></p>
+
+  <section class="card" aria-label="Test sonuçları">
+    <h2>Test sonuçları</h2>
+    <div id="results" class="results"></div>
+  </section>
+
+  <section class="card log-card" aria-label="Tam log">
+    <div class="card-head">
+      <h2>Tam log</h2>
+      <span id="log-size" class="muted"></span>
+    </div>
+    <textarea id="log-text" class="log-text" readonly spellcheck="false" aria-label="Kopyalanabilir tam log"></textarea>
+    <p class="hint">Log'u buradan uzun basıp kopyalayabilir veya "Copy log" düğmesini kullanabilirsiniz.</p>
+  </section>
+
+  <footer class="footer">
+    WebUI tamamen çevrimdışıdır. Harici CDN, yazı tipi veya internet bağlantısı kullanmaz.
+  </footer>
+</main>
+<script src="meta.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
