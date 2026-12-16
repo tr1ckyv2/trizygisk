@@ -36,6 +36,7 @@
 #include <linux/ptrace.h>
 #include <linux/kprobes.h>
 #include <linux/cred.h>
+#include <linux/capability.h>
 #include <asm/cacheflush.h>
 #include <asm/processor.h>
 
@@ -253,6 +254,7 @@ static void proto_map_destroy(struct proto_map *m)
 static long proto_inject(struct tr1inj_req *req)
 {
 	struct task_struct *task;
+	const struct cred *cred;
 	struct mm_struct *mm;
 	struct proto_map *m;
 	struct proto_work *w = NULL;
@@ -271,6 +273,18 @@ static long proto_inject(struct tr1inj_req *req)
 	rcu_read_unlock();
 	if (!task)
 		return -ESRCH;
+
+	/* Only Android application UIDs may be targeted. Root and low-UID
+	 * system processes are rejected before any mm or VMA work.
+	 */
+	cred = get_task_cred(task);
+	if (!cred || __kuid_val(cred->euid) < PROTO_HIDE_MIN_UID) {
+		if (cred)
+			put_cred(cred);
+		put_task_struct(task);
+		return -EPERM;
+	}
+	put_cred(cred);
 
 	mm = get_task_mm(task);
 	if (!mm) {
@@ -376,6 +390,8 @@ static long proto_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 	if (cmd != PROTO_IOC_INJECT)
 		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
 	memset(&req, 0, sizeof(req));
 	if (get_user(req.pid, &((struct tr1inj_req __user *)ureq)->pid) ||
 	    get_user(req.marker_addr,
