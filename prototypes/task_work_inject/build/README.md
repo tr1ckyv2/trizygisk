@@ -86,6 +86,14 @@ target/debug/tr1inj_module_check \
 kullanım/dosya hatası. İstenen vermagic `--release` ve `.config`'ten
 hesaplanır; özel bir yapılandırmada `--vermagic` ile açıkça verilebilir.
 
+## lkmloader kaynağı ve lisansı
+
+`preinit/bin/lkmloader`, [Rouyashiki/lkmloader](https://github.com/Rouyashiki/lkmloader)
+reposundan alınan `lkmloader` aracıdır (vendored kaynak:
+`kernelsu/lkmloader/`). MIT lisanslıdır; Copyright (c) 2026 Anatdx. MIT, telif
+bildirimi ve izin metninin kopyalarda korunmasını şart koşar; bu nedenle
+`LICENSE.lkmloader` modül ZIP'ine eklenir.
+
 ## İmza ve `CONFIG_MODULE_SIG_FORCE`
 
 - Stok cihaz çekirdeğinde `CONFIG_MODULE_SIG_FORCE=y` ise çekirdek, imzasız

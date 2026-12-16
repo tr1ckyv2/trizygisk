@@ -20,6 +20,8 @@ Required:
                          android16-6.12=out/android16-6.12/tr1inj_proto.ko
   --release KMI=RELEASE  Stock kernel release baked into that KMI's vermagic
                          (repeatable; one per --ko).
+  --lkmloader PATH       Static aarch64 lkmloader binary for
+                         preinit/bin/lkmloader (required).
 
 Options:
   --author NAME          module.prop author (default: tr1ckyv2).
@@ -35,8 +37,9 @@ Options:
                          tr1inj_runner=dist/bin/tr1inj_runner.
   -h, --help             Show this help.
 
-ZIP contents: module.prop, README.md, customize.sh, preinit/preinit.conf,
-ko/<KMI>/tr1inj_proto.ko, webroot/{index.html,style.css,app.js,meta.js,bins}.
+ZIP contents: module.prop, README.md, LICENSE.lkmloader, customize.sh,
+preinit/preinit.conf, preinit/bin/lkmloader, ko/<KMI>/tr1inj_proto.ko,
+webroot/{index.html,style.css,app.js,meta.js,bins}.
 EOF
 }
 
@@ -58,6 +61,7 @@ REL_KMIS=()
 REL_VALUES=()
 BUILD_TYPE="prod"
 KERNEL_CONFIG=""
+LOADER_PATH=""
 BIN_NAMES=()
 BIN_PATHS=()
 
@@ -108,6 +112,11 @@ while [[ $# -gt 0 ]]; do
             KERNEL_CONFIG="$2"
             shift 2
             ;;
+        --lkmloader)
+            [[ $# -ge 2 ]] || die "--lkmloader requires a value"
+            LOADER_PATH="$2"
+            shift 2
+            ;;
         --bin)
             [[ $# -ge 2 ]] || die "--bin requires NAME=PATH"
             spec="$2"
@@ -152,6 +161,9 @@ done
 [[ "$VERSION" =~ ^[0-9a-fA-F]{4,40}$ ]] || die "--version must be a commit SHA prefix: $VERSION"
 [[ -n "$OUT" ]] || die "--out is required"
 [[ ${#KO_KMIS[@]} -gt 0 ]] || die "at least one --ko KMI=PATH is required"
+[[ -n "$LOADER_PATH" ]] || die "--lkmloader is required"
+[[ -f "$LOADER_PATH" && -s "$LOADER_PATH" ]] \
+    || die "--lkmloader file missing or empty: $LOADER_PATH"
 [[ "$AUTHOR" != *$'\n'* ]] || die "--author must be a single line"
 [[ "$DESCRIPTION" != *$'\n'* ]] || die "--description must be a single line"
 [[ -n "$KERNEL_SOURCE" && "$KERNEL_SOURCE" != *$'\n'* ]] \
@@ -167,7 +179,8 @@ esac
 [[ -z "$KERNEL_CONFIG" || -f "$KERNEL_CONFIG" ]] \
     || die "kernel config not found: $KERNEL_CONFIG"
 [[ -f "$TEMPLATE_DIR/README.md.in" && -f "$TEMPLATE_DIR/customize.sh" \
-    && -f "$TEMPLATE_DIR/preinit.conf" && -f "$TEMPLATE_DIR/webroot/index.html" \
+    && -f "$TEMPLATE_DIR/preinit.conf" && -f "$TEMPLATE_DIR/lkmloader/LICENSE" \
+    && -f "$TEMPLATE_DIR/webroot/index.html" \
     && -f "$TEMPLATE_DIR/webroot/style.css" && -f "$TEMPLATE_DIR/webroot/app.js" ]] \
     || die "packaging templates missing under $TEMPLATE_DIR"
 
@@ -210,7 +223,12 @@ done
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/tr1inj-ksu.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 STAGE="$TMP/stage"
-mkdir -p "$STAGE/preinit" "$STAGE/ko" "$STAGE/webroot"
+mkdir -p "$STAGE/preinit/bin" "$STAGE/ko" "$STAGE/webroot"
+cp "$LOADER_PATH" "$STAGE/preinit/bin/lkmloader"
+chmod 0755 "$STAGE/preinit/bin/lkmloader"
+# MIT requires the copyright and permission notice to travel with copies.
+cp "$TEMPLATE_DIR/lkmloader/LICENSE" "$STAGE/LICENSE.lkmloader"
+chmod 0644 "$STAGE/LICENSE.lkmloader"
 cp "$TEMPLATE_DIR/webroot/index.html" "$STAGE/webroot/index.html"
 cp "$TEMPLATE_DIR/webroot/style.css" "$STAGE/webroot/style.css"
 cp "$TEMPLATE_DIR/webroot/app.js" "$STAGE/webroot/app.js"
@@ -285,6 +303,9 @@ chmod 0755 "$STAGE/customize.sh"
 
 cp "$TEMPLATE_DIR/preinit.conf" "$STAGE/preinit/preinit.conf"
 
+LOADER_SHA="$(sha256sum "$LOADER_PATH" | awk '{print $1}')"
+[[ "$LOADER_SHA" =~ ^[0-9a-f]{64}$ ]] || die "cannot compute sha256 for $LOADER_PATH"
+LOADER_SIZE="$(wc -c < "$LOADER_PATH" | tr -d ' ')"
 json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"
@@ -330,7 +351,10 @@ fi
     printf '  "kernelSource": "%s",\n' "$(json_escape "$KERNEL_SOURCE")"
     printf '  "kernelCommit": "%s",\n' "$(json_escape "$KERNEL_COMMIT")"
     printf '  "moduleLayout": "%s",\n' "$(json_escape "$MODULE_LAYOUT")"
-    printf '  "webuiVersion": 1,\n'
+    printf '  "webuiVersion": 2,\n'
+    printf '  "loadMethod": "lkmloader",\n'
+    printf '  "lkmloader": {"path": "preinit/bin/lkmloader", "sha256": "%s", "size": %s},\n' \
+        "$(json_escape "$LOADER_SHA")" "$LOADER_SIZE"
     printf '  "expectedConfig": {\n'
     json_count=0
     while IFS=$'\t' read -r cfg_key cfg_value; do
@@ -360,7 +384,8 @@ chmod 0644 "$STAGE/webroot/meta.js"
 mkdir -p "$(dirname "$OUT")"
 OUT_ABS="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 rm -f "$OUT_ABS"
-ZIP_FILES=(README.md customize.sh module.prop preinit/preinit.conf \
+ZIP_FILES=(README.md LICENSE.lkmloader customize.sh module.prop \
+    preinit/preinit.conf preinit/bin/lkmloader \
     webroot/index.html webroot/style.css webroot/app.js webroot/meta.js)
 for ((i = 0; i < ${#KO_KMIS[@]}; i++)); do
     ZIP_FILES+=("ko/${KO_KMIS[$i]}/tr1inj_proto.ko")

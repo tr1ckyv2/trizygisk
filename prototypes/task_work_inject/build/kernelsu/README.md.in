@@ -7,18 +7,23 @@
 - Çekirdek commit: @KERNEL_COMMIT@
 - module_layout CRC: @MODULE_LAYOUT@
 - Modül durumu: imzasız `.ko` (stok imza anahtarıyla imzalanmadı).
+- Yükleme yöntemi: `lkmloader` (`preinit/bin/lkmloader`).
 
 Bu ZIP'teki `.ko`, yukarıdaki çekirdek kaynağı ve commit için o ağacın kendi
 `Module.symvers` ve KMI sembol listeleriyle derlenmiş ve doğrulanmıştır.
-Farklı bir çekirdeğin `Module.symvers` değerleriyle derlenmiş bir `.ko`
-genellikle `module_layout` veya sembol CRC uyuşmazlığı ile reddedilir.
+Kurulumda modül KernelSU/KazeSU `preinit` aşamasında `lkmloader` ile yüklenir.
+`lkmloader`, tanımsız sembolleri `/proc/kallsyms` adresleriyle bağlar; böylece
+`module_layout` dahil sembol sürümü/CRC denetimi aşılmış olur. Çekirdek
+`ENOEXEC` ile vermagic uyuşmazlığı bildirirse `lkmloader` `.modinfo` içindeki
+vermagic'i düzeltip bir kez daha dener. Bu yalnızca sembol bağlama ve vermagic
+düzeltmesidir; farklı KMI/ABI yapısal uyumsuzluğunu gidermez.
 
 ## Bu ZIP ne kurar?
 
 `tr1inj_proto.ko` deneysel bir çekirdek modülüdür. `/dev/tr1inj` adlı bir misc
 cihazı (0600) oluşturur, birkaç kprobe/kretprobe kaydeder ve `dmesg` içine
-`tr1inj_proto: ready` yazar. KernelSU/KazeSU `preinit` aşamasında `insmod` ile
-sonraki açılışta yüklenir.
+`tr1inj_proto: ready` yazar. KernelSU/KazeSU `preinit` aşamasında `lkmloader`
+ile sonraki açılışta yüklenir.
 
 ## Bu ne YAPMAZ?
 
@@ -35,10 +40,20 @@ sonraki açılışta yüklenir.
 
 - `module.prop` — KernelSU modül bilgileri.
 - `ko/<KMI>/tr1inj_proto.ko` — KMI başına çekirdek modülü.
-- `customize.sh` — kurulumda cihazın çekirdek sürümünü denetler ve uygun `.ko`
-  dosyasını `preinit/kmod/` altına kopyalar.
-- `preinit/preinit.conf` — `insmod? kmod/tr1inj_proto.ko` ile modülü yükler;
-  yükleme başarısız olsa bile açılışı engellemez.
+- `preinit/bin/lkmloader` — `arm64-v8a` için Android NDK ile statik derlenmiş
+  `lkmloader` ikilisi. Kaynak: [Rouyashiki/lkmloader](https://github.com/Rouyashiki/lkmloader)
+  (vendored kopya: `kernelsu/lkmloader/`), MIT lisansı; Copyright (c) 2026
+  Anatdx. Lisans metni ZIP içindeki `LICENSE.lkmloader` dosyasındadır.
+  `preinit` sırasında kabuk ve `/apex` olmadığı için dinamik bağlayıcıya ihtiyaç
+  duymaz.
+- `LICENSE.lkmloader` — `lkmloader` için MIT lisansı ve telif bildirimi.
+- `customize.sh` — kurulumda cihazın çekirdek sürümünü denetler, uygun `.ko`
+  dosyasını `preinit/kmod/` altına kopyalar ve `preinit/bin/lkmloader` dosyasını
+  çalıştırılabilir (0755) yapar.
+- `preinit/preinit.conf` — `exec? -t 15000 bin/lkmloader kmod/tr1inj_proto.ko`
+  ile modülü yükler. Yollar preinit dizinine görelidir (ksud bu dizini açılış
+  öncesi `/metadata` altına kopyalar; `/data/adb` preinit sırasında erişilebilir
+  değildir). Başarısızlık açılışı engellemez; hata `dmesg`/kmsg'ye yazılır.
 - `webroot/` — KernelSU/KazeSU modül **WebUI**'si (`index.html`, `style.css`,
   `app.js`, paketleme sırasında üretilen `meta.js`). Tamamen çevrimdışıdır;
   harici CDN, yazı tipi veya internet kullanmaz.
@@ -51,17 +66,23 @@ sonraki açılışta yüklenir.
 Kurulumdan sonra KernelSU/KazeSU yöneticisinde **Modules** listesinde
 `tr1inj_proto` kartını açın ve **WebUI** düğmesine dokunun. Sayfa açılır açılmaz
 tüm teşhisleri kendi kendine çalıştırır; modül yüklü değilse bile açılır ve
-`module_layout` / `dmesg` hatalarını gösterir:
+yükleme yolunu / hataları gösterir:
 
 - `uname -r` ile ZIP'in beklediği release karşılaştırması,
+- modülün hangi yolla yüklendiği (`lkmloader`, `preinit/bin/lkmloader`),
 - modül yüklü mü (`/proc/modules`, `lsmod`, `/sys/module/tr1inj_proto`,
   `/dev/tr1inj`),
-- modül dosyalarının varlığı ve SHA-256'sı, `preinit.conf` içeriği,
-- `dmesg` içinde `tr1inj_proto`, `module_layout`, `version magic`,
-  `Unknown symbol`, `disagrees`, `module verification` satırları,
+- modül dosyalarının varlığı ve SHA-256'sı; `preinit/bin/lkmloader` dosyasının
+  varlığı ve `meta.js` içindeki beklenen SHA-256 ile eşleşmesi,
+- `preinit.conf` içeriği ve `bin/lkmloader kmod/tr1inj_proto.ko` yükleme
+  satırının varlığı,
+- `dmesg` içinde `tr1inj_proto`, `lkmloader`, `loader:`, `ksu_preinit`
+  satırları; `module_layout`, `version magic`, `Unknown symbol`,
+  `disagrees`, `module verification` hataları,
 - cihazın `/proc/config.gz` ayarlarının ZIP'in derlendiği ayarlarla
   karşılaştırması (varsa),
-- cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC'si (varsa),
+- cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC'si (varsa;
+  farklıysa uyarı verir, çünkü `lkmloader` bu denetimi atlar),
 - modül yüklüyse güvenli fonksiyonel testler: `tr1inj_runner device-smoke`
   (Normal, ProcPaths, ProcPaths2; fork edilen çocuk süreçler çıkar, kalıcı
   değişiklik bırakmaz, modülü kaldırmaz, `dmesg` temizlemez).
@@ -70,9 +91,11 @@ Her adım için **GEÇTİ / KALDI / UYARI / ATLANDI** ve kısa açıklama görü
 Sayfadaki **Copy log** düğmesi tam log metnini panoya kopyalar; **Log'u kaydet**
 düğmesi aynı metni indirir ve cihazda
 `/data/adb/modules/tr1inj_proto/last-report.log` dosyasına yazar. Log; çekirdek
-sürümü, modül durumu, tüm test sonuçları ve hata satırlarını içerir. Modül
-henüz yüklenmiyorsa WebUI'daki **insmod dene** düğmesi yüklemeyi bir kez dener
-ve `dmesg` çıktısını loga ekler (modül zaten yüklüyse düğme kapalıdır).
+sürümü, yükleme yöntemi, lkmloader yolu/SHA-256'sı, modül durumu, tüm test
+sonuçları ve hata satırlarını içerir. Modül henüz yüklenmiyorsa WebUI'daki
+**lkmloader dene** düğmesi `preinit/bin/lkmloader` ile yüklemeyi bir kez dener
+(gerekirse `/data/local/tmp` kopyasına düşer) ve `dmesg` çıktısını loga ekler
+(modül zaten yüklüyse düğme kapalıdır).
 
 ### Fonksiyonel testler ve `TR1INJ_TESTING`
 
@@ -88,41 +111,86 @@ türünü parametre adımında ve meta bilgisinde gösterir.
 
 ## Yükleme yöntemi
 
-Kurulumda KernelSU/KazeSU'nun **yerleşik `preinit` `insmod`** eylemi kullanılır.
-`lkmloader.ko` incelendi ve ZIP'e konmadı: `lkmloader` ihraç edilmemiş
-sembolleri yamalar ve çekirdeğin iç `load_module` yolunu çağırır; modül imza
-denetimini atlatmaz. Bu modül doğrulayıcıdan geçen yalnızca KMI sembollerini
-içe aktardığı için `lkmloader`'a ihtiyaç yoktur. Yerleşik `preinit` `insmod`,
-SELinux politikası yüklenmeden önce çalışan resmi ve daha güvenli yoldur.
+Kurulumda KernelSU/KazeSU'nun `preinit` mekanizması kullanılır.
+`preinit/preinit.conf` şu satırı içerir:
+
+```text
+exec? -t 15000 bin/lkmloader kmod/tr1inj_proto.ko
+```
+
+- `exec?` eylemi isteğe bağlıdır: `lkmloader` sıfırdan farklı dönerse açılış
+  devam eder, hata `dmesg`/kmsg'ye yazılır. `-t 15000` milisaniye zaman
+  aşımıdır.
+- Yollar preinit dizinine görelidir. `preinit` çalışırken çalışma dizini
+  `/metadata` altındaki kopyadır; `/system`, `/vendor`, `/proc`, `/sys`,
+  `/dev` ve `/metadata` erişilebilir, `/data/adb` ve `/apex` erişilebilir
+  değildir. Bu nedenle `/data/adb/modules/...` gibi mutlak yol kullanılmaz.
+- `lkmloader` statik bir `aarch64` ELF'tir; kabuk, `insmod` veya `/apex`
+  gerektirmez.
+- `lkmloader` ne yapar:
+  1. `.ko` ELF'sini okur ve gerekli sembol tablosunu doğrular.
+  2. `/proc/kallsyms` içindeki adreslerle tanımsız sembolleri `SHN_ABS`
+     adreslerine çevirir. Böylece `module_layout` ve diğer sembol sürüm/CRC
+     denetimleri çekirdek tarafından uygulanmaz (KptrGuard bu sırada
+     `kptr_restrict` değerini geçici olarak değiştirir ve geri yükler).
+  3. Görüntüyü mühürlü bir `memfd` üzerinden `finit_module` ile yükler;
+     `finit_module` kullanılamazsa veya izin vermezse `init_module`e düşer.
+  4. Çekirdek `ENOEXEC` döndürürse `/dev/kmsg` içindeki yeni kayıtlarda kesin
+     vermagic uyuşmazlığını bulur, `.modinfo` vermagic'ini çekirdeğin istediği
+     değerle değiştirir ve bir kez daha dener (`loader: retrying with
+     kernel-required vermagic: ...`).
+  5. Hataları `stderr`e `loader: ...` biçiminde yazar; preinit runner bunları
+     `ksu_preinit[tr1inj_proto]: loader: ...` olarak kmsg'ye aktarır.
+- Başarıda `lkmloader` çıktı vermez. Beklenen `dmesg` satırları:
+
+  ```text
+  ksu_preinit: [tr1inj_proto] start
+  tr1inj_proto: ready
+  ksu_preinit: [tr1inj_proto] exec bin/lkmloader ok
+  ksu_preinit: [tr1inj_proto] done
+  ```
+
+  Vermagic düzeltmesi kullanıldıysa ayrıca
+  `ksu_preinit[tr1inj_proto]: loader: retrying with kernel-required vermagic: ...`
+  görülür.
 
 ## Kurulum
 
 1. Telefonda sürümü kontrol edin: `adb shell uname -r`. Çıktı yukarıdaki
    vermagic release ile birebir aynı olmalıdır. Farklıysa bu ZIP cihazınıza
-   uymaz; modülü hedef çekirdek kaynağına göre yeniden derleyin (GitHub
-   Actions'ta **Build KernelSU module** veya **Build custom-kernel KernelSU
-   module** workflow'unu doğru `release` ve çekirdek kaynağı girdileriyle
-   çalıştırın). Stok akışında farklı bir OTA sürümü için `gki_tag` ve
-   `gki_build_id` girdilerini de o sürüme karşılık gelen GKI tag'i ve CI
-   build numarasıyla güncelleyin; workflow bu değerlerin uyuşmadığını
-   derlemeden önce reddeder.
+   uymaz; `lkmloader` vermagic'i yalnızca çekirdeğin bildirdiği kesin bir
+   uyuşmazlıkta düzeltebilir, farklı KMI/ABI uyumsuzluğunu gideremez. Modülü
+   hedef çekirdek kaynağına göre yeniden derleyin (GitHub Actions'ta **Build
+   KernelSU module** veya **Build custom-kernel KernelSU module** workflow'unu
+   doğru `release` ve çekirdek kaynağı girdileriyle çalıştırın). Stok akışında
+   farklı bir OTA sürümü için `gki_tag` ve `gki_build_id` girdilerini de o
+   sürüme karşılık gelen GKI tag'i ve CI build numarasıyla güncelleyin;
+   workflow bu değerlerin uyuşmadığını derlemeden önce reddeder.
 2. KernelSU/KazeSU yöneticisinde **Modules → Install** (veya modül kur)
    seçeneğiyle bu ZIP'i kurun.
 3. Cihazı yeniden başlatın. `customize.sh` uyumsuz çekirdekte kurulumu zaten
-   iptal eder.
+   iptal eder. Hot install `preinit` çalıştırmaz; yükleme sonraki açılışta
+   yapılır.
 4. Doğrulama:
    ```sh
    adb shell ls -l /dev/tr1inj
-   adb shell dmesg | grep -E 'tr1inj_proto|version magic|Protected symbol|module verification'
+   adb shell dmesg | grep -E 'tr1inj_proto|lkmloader|loader:|ksu_preinit.*tr1inj_proto|version magic|Unknown symbol'
    ```
-   Başarılı yüklemede `tr1inj_proto: ready` görünür. Modül listesinde
-   `tr1inj_proto` görünür (`cat /proc/modules`).
+   Başarılı yüklemede `tr1inj_proto: ready` ve
+   `ksu_preinit: [tr1inj_proto] exec bin/lkmloader ok` görünür. Modül
+   listesinde `tr1inj_proto` görünür (`cat /proc/modules`). Hata varsa
+   `ksu_preinit[tr1inj_proto]: loader: ...` ve/veya
+   `ksu_preinit: [tr1inj_proto] exec bin/lkmloader exited with 1` görünür.
 
 `preinit` yalnızca standart açılışta ve KernelSU/KazeSU `preinit` desteğiyle
 çalışır. `late-load` modunda veya `preinit=0` ile başlatılan çekirdekte bu
-otomatik yükleme çalışmaz. Böyle bir durumda `.ko` dosyasını root kabuğundan
-kendi yönteminizle (ör. `insmod` veya `lkmloader.ko`) yükleyebilirsiniz:
-`/data/adb/modules/tr1inj_proto/ko/android16-6.12/tr1inj_proto.ko`.
+otomatik yükleme çalışmaz. Böyle bir durumda root kabuğundan şunu çalıştırın:
+
+```sh
+cd /data/adb/modules/tr1inj_proto
+chmod 0755 preinit/bin/lkmloader
+./preinit/bin/lkmloader preinit/kmod/tr1inj_proto.ko
+```
 
 ## İmza ve `CONFIG_MODULE_SIG_FORCE`
 
@@ -133,10 +201,12 @@ yüklenmesine izin verir. Ancak cihazınızda `CONFIG_MODULE_SIG_FORCE=y` veya
 `module.sig_enforce=1` / `/sys/module/module/parameters/sig_enforce` değeri `Y`
 ise çekirdek imzasız veya güvenilmeyen imzalı modülü reddeder
 (`module verification failed` / `EKEYREJECTED` / `Operation not permitted`).
-O durumda modülü cihazın güvendiği sertifikaya ait özel anahtarla
-(`CONFIG_MODULE_SIG_HASH`, bu ağaçta genellikle `sha1`) imzalamak gerekir;
-`build-module.sh --sign-key ... --sign-cert ...` bunu destekler. Anahtarı
-repoya koymayın. Kurulumda `sig_enforce=Y` görülürse `customize.sh` uyarı basar.
+`lkmloader` imza denetimini atlamaz; bu durumda `finit_module`/`init_module`
+başarısız olur ve modül `dmesg` içine yazılmaz. Modülü cihazın güvendiği
+sertifikaya ait özel anahtarla (`CONFIG_MODULE_SIG_HASH`, bu ağaçta genellikle
+`sha1`) imzalamak gerekir; `build-module.sh --sign-key ... --sign-cert ...`
+bunu destekler. Anahtarı repoya koymayın. Kurulumda `sig_enforce=Y` görülürse
+`customize.sh` uyarı basar.
 
 ## Kaldırma
 
@@ -148,13 +218,19 @@ olur veya bekler; yeniden başlatma temiz kaldırır.
 
 - Yalnızca `@KMIS@` hedeflenir. Değişmeyen kaynak `PROCMAP_QUERY` gibi 6.12
   API'lerine dayandığı için daha eski DDK KMI'leri bu workflow'da derlenmez.
+- `lkmloader` `module_layout` ve sembol CRC denetimini atlar, ancak modülün
+  kullandığı tüm çekirdek sembollerinin çalışan çekirdekte bulunması ve
+  yapısal ABI'nin uyumlu olması gerekir. Farklı KMI veya yapısal olarak
+  değişmiş bir çekirdekte sembol adları bulunsa bile yükleme başarısız olabilir
+  veya çekirdek kararsızlaşabilir.
 - Özel çekirdek derlemesi kirli bir çalışma ağacından gelmişse (`-dirty`),
   bu ZIP yalnızca belirtilen commit'in temiz kaynağı ve `Module.symvers`
-  değerleriyle derlenmiştir. Cihazdaki kirli değişiklikler yapısal tipleri
-  veya dışa aktarılan sembolleri değiştirdiyse yükleme yine CRC uyuşmazlığıyla
-  reddedilebilir; bu durumda ağacın tam kirli haliyle yeniden derleyin.
-- Release dizesi cihazın `uname -r` çıktısıyla birebir aynı olmalıdır; OTA
-  sonrası sürüm değişirse modül yeniden derlenmelidir.
+  değerleriyle derlenmiştir. Kirli değişiklikler dışa aktarılan sembolleri
+  kaldırdıysa veya yapısal tipleri değiştirdiyse `lkmloader` bunu gideremez.
+- Release dizesi cihazın `uname -r` çıktısıyla birebir aynı olmalıdır;
+  `lkmloader` yalnızca çekirdeğin `dmesg`/kmsg'ye yazdığı kesin vermagic
+  uyuşmazlığını bir kez düzeltebilir. OTA sonrası yapısal sürüm değişirse
+  modül yeniden derlenmelidir.
 - Bu ZIP cihazda değil, QEMU ve derleme/doğrulama testleriyle sınanmıştır.
   OEM çekirdek yapılandırması, SELinux/verified boot kuralları veya KMI dışı
   sembol kullanımı yüklemeyi engelleyebilir.
@@ -166,6 +242,41 @@ olur veya bekler; yeniden başlatma temiz kaldırır.
 - Modül yüklü değilken fonksiyonel testler **ATLANDI** olarak işaretlenir;
   yalnızca teşhis adımları çalışır. `tr1inj_runner` ikilileri ZIP'e eklenmezse
   (eski paketleme) fonksiyonel adım yine ATLANDI olur.
-- `insmod dene` yalnızca root kabuğunda `insmod` komutu varsa çalışır; KernelSU
-  `preinit` dışında yükleme başarısız olursa cihazda kalıcı bir değişiklik
-  bırakmaz.
+- `preinit` toplam boyutu `/metadata` sınırı nedeniyle 4 MiB'ı aşamaz (`.ko`
+  yaklaşık 385 KB, statik `lkmloader` yaklaşık 465 KB) ve `preinit` üst üste
+  3 başarısız açılıştan sonra devre dışı bırakılır.
+- `preinit` yalnızca root sahipli ve group/other writable olmayan dosyaları
+  çalıştırır. `customize.sh` `preinit/bin/lkmloader` izinlerini 0755 yapar;
+  dosya izinleri bozulursa yükleme çalışmaz.
+- **`lkmloader`'ın başarısız olacağı durumlar:**
+  - `/proc/kallsyms` okunamazsa (`loader: cannot read /proc/kallsyms: ...`)
+    veya adresler 0 geliyorsa sembol bağlanamaz; `unresolved symbol` uyarısı
+    çıkar ve çekirdek modülü `Unknown symbol` ile reddeder.
+  - Modülün ihtiyaç duyduğu bir tanımsız sembol `/proc/kallsyms` içinde yoksa
+    (ör. yalnızca ayrı bir vendor modülünde tanımlıysa ve preinit sırasında
+    yüklü değilse veya çekirdekte kullanılmıyorsa) `loader: unresolved
+    symbol: ...` yazılır ve yükleme başarısız olur.
+  - Çekirdek imza zorunluluğu getiriyorsa (`CONFIG_MODULE_SIG_FORCE=y`,
+    `module.sig_enforce=1`, `sig_enforce=Y`) veya imzayı reddediyorsa
+    `lkmloader` imza denetimini atlamaz; `finit_module(memfd)` /
+    `init_module` `EKEYREJECTED` veya `EPERM` ile başarısız olur.
+  - Modül yükleme çekirdek tarafından yasaklanmışsa (`CONFIG_MODULES` kapalı,
+    kernel lockdown, SELinux/izin reddi) `finit_module`/`init_module`
+    `Operation not permitted` veya benzeri hatayla döner.
+  - `memfd_create` veya mühürleme kullanılamıyorsa `lkmloader` `init_module`
+    yoluna düşer; bu yol da engelli veya başarısızsa yükleme olmaz.
+  - Çekirdek `ENOEXEC` dışında kalıcı bir hata döndürürse (ör. `ENOEXEC`
+    olmadan `Invalid argument`, `No such file or directory`) vermagic retry
+    yapılmaz; `ENOEXEC` olsa bile `/dev/kmsg` yeni kayıtlarında kesin vermagic
+    uyuşmazlığı bulunamazsa (`loader: ENOEXEC without an exact vermagic
+    mismatch record`) veya düzeltilmiş vermagic de reddedilirse yükleme
+    başarısız olur.
+  - `.ko` farklı KMI/ABI için derlenmişse veya yapısal olarak uyumsuzsa
+    sembol adresleri bağlansa bile modül reddedilebilir ya da çekirdek
+    kararsızlaşabilir.
+  - `lkmloader` preinit dışında çalıştırılamazsa (late-load modu,
+    `preinit=0`, hot install, 3 başarısız açılış sonrası devre dışı bırakma)
+    otomatik yükleme olmaz. Statik olmayan bir `lkmloader` veya bozuk izinli
+    dosya da çalıştırılamaz.
+- `lkmloader dene` düğmesi root kabuğunda `preinit/bin/lkmloader` dosyasını
+  çalıştırır; başarısız olursa cihazda kalıcı bir değişiklik bırakmaz.

@@ -30,12 +30,17 @@ printf 'fake-kernel-module-bytes' > "$TMP/ko/$KMI/tr1inj_proto.ko"
 printf 'CONFIG_MODVERSIONS=y\n# CONFIG_LIVEPATCH is not set\nCONFIG_UNRELATED=foo\n' > "$TMP/kernel.config"
 printf '#!/bin/sh\necho fake-runner\n' > "$TMP/fake-runner"
 chmod 0755 "$TMP/fake-runner"
+printf 'fake-lkmloader-binary-bytes' > "$TMP/fake-lkmloader"
+chmod 0755 "$TMP/fake-lkmloader"
 KO_SHA="$(sha256sum "$TMP/ko/$KMI/tr1inj_proto.ko" | awk '{print $1}')"
+LOADER_SHA="$(sha256sum "$TMP/fake-lkmloader" | awk '{print $1}')"
+LOADER_SIZE="$(wc -c < "$TMP/fake-lkmloader" | tr -d ' ')"
 
 "$SCRIPT" \
     --version "$SHA" \
     --ko "$KMI=$TMP/ko/$KMI/tr1inj_proto.ko" \
     --release "$KMI=$RELEASE" \
+    --lkmloader "$TMP/fake-lkmloader" \
     --kernel-config "$TMP/kernel.config" \
     --bin "tr1inj_runner=$TMP/fake-runner" \
     --out "$TMP/tr1inj.zip"
@@ -43,7 +48,7 @@ KO_SHA="$(sha256sum "$TMP/ko/$KMI/tr1inj_proto.ko" | awk '{print $1}')"
 [[ -f "$TMP/tr1inj.zip" ]] || fail "zip was not created"
 
 mapfile -t entries < <(unzip -Z1 "$TMP/tr1inj.zip" | sort)
-expected=$'README.md\ncustomize.sh\nko/android16-6.12/tr1inj_proto.ko\nmodule.prop\npreinit/preinit.conf\nwebroot/app.js\nwebroot/bin/tr1inj_runner\nwebroot/index.html\nwebroot/meta.js\nwebroot/style.css'
+expected=$'LICENSE.lkmloader\nREADME.md\ncustomize.sh\nko/android16-6.12/tr1inj_proto.ko\nmodule.prop\npreinit/bin/lkmloader\npreinit/preinit.conf\nwebroot/app.js\nwebroot/bin/tr1inj_runner\nwebroot/index.html\nwebroot/meta.js\nwebroot/style.css'
 [[ "${entries[*]}" == "$(echo "$expected" | tr '\n' ' ' | sed 's/ $//')" ]] \
     || fail "unexpected zip entries: ${entries[*]}"
 pass "zip has expected entries (including webroot and bin)"
@@ -66,6 +71,9 @@ grep -q '"release": "'"$RELEASE"'"' "$TMP/meta.js" || fail "meta.js lacks releas
 grep -q '"sha256": "'"$KO_SHA"'"' "$TMP/meta.js" || fail "meta.js lacks ko sha256"
 grep -q '"CONFIG_MODVERSIONS": "y"' "$TMP/meta.js" || fail "meta.js lacks CONFIG_MODVERSIONS"
 grep -q '"CONFIG_LIVEPATCH": "n"' "$TMP/meta.js" || fail "meta.js lacks CONFIG_LIVEPATCH=n"
+grep -q '"loadMethod": "lkmloader"' "$TMP/meta.js" || fail "meta.js lacks loadMethod"
+grep -qF '"path": "preinit/bin/lkmloader", "sha256": "'"$LOADER_SHA"'", "size": '"$LOADER_SIZE" "$TMP/meta.js" \
+    || fail "meta.js lacks lkmloader path/sha256/size"
 ! grep -q 'CONFIG_UNRELATED' "$TMP/meta.js" || fail "meta.js leaks unrelated config keys"
 ! grep -q '@[A-Z_]*@' "$TMP/meta.js" || fail "meta.js has an unreplaced placeholder"
 pass "meta.js embeds version, release, sha256, and selected config"
@@ -86,16 +94,28 @@ grep -q 'Zygisk' "$TMP/README.md" || fail "README lacks non-Zygisk note"
 grep -q 'tetikleyici' "$TMP/README.md" || fail "README lacks trigger note"
 grep -q 'imzasız' "$TMP/README.md" || fail "README lacks unsigned note"
 grep -q 'lkmloader' "$TMP/README.md" || fail "README lacks lkmloader note"
+grep -q 'Rouyashiki/lkmloader' "$TMP/README.md" || fail "README lacks lkmloader credit"
+grep -q 'Anatdx' "$TMP/README.md" || fail "README lacks lkmloader copyright"
 grep -q 'WebUI' "$TMP/README.md" || fail "README lacks WebUI section"
 grep -q 'device-smoke' "$TMP/README.md" || fail "README lacks device-smoke note"
 grep -q 'TR1INJ_TESTING' "$TMP/README.md" || fail "README lacks TR1INJ_TESTING note"
 ! grep -q '@[A-Z_]*@' "$TMP/README.md" || fail "README has unreplaced placeholder"
 pass "README documents version, release, scope, signing, and loader"
 
+unzip -p "$TMP/tr1inj.zip" LICENSE.lkmloader > "$TMP/LICENSE.lkmloader"
+cmp "$BUILD_DIR/kernelsu/lkmloader/LICENSE" "$TMP/LICENSE.lkmloader" \
+    || fail "LICENSE.lkmloader differs from the vendored MIT license"
+grep -q 'Copyright (c) 2026 Anatdx' "$TMP/LICENSE.lkmloader" \
+    || fail "LICENSE.lkmloader lacks upstream copyright notice"
 unzip -p "$TMP/tr1inj.zip" preinit/preinit.conf > "$TMP/preinit.conf"
-grep -qx 'insmod? kmod/tr1inj_proto.ko' "$TMP/preinit.conf" \
-    || fail "preinit.conf does not load kmod/tr1inj_proto.ko tolerantly"
-pass "preinit.conf loads module without blocking boot on failure"
+grep -qx 'exec? -t 15000 bin/lkmloader kmod/tr1inj_proto.ko' "$TMP/preinit.conf" \
+    || fail "preinit.conf does not load kmod/tr1inj_proto.ko with lkmloader"
+! grep -q 'insmod' "$TMP/preinit.conf" || fail "preinit.conf still uses insmod"
+unzip -p "$TMP/tr1inj.zip" preinit/bin/lkmloader > "$TMP/loader-check"
+cmp "$TMP/fake-lkmloader" "$TMP/loader-check" || fail "preinit/bin/lkmloader differs from input"
+[[ "$(zipinfo -l "$TMP/tr1inj.zip" preinit/bin/lkmloader | awk '{print $1}')" == "-rwxr-xr-x" ]] \
+    || fail "preinit/bin/lkmloader is not executable in zip"
+pass "preinit.conf and lkmloader are packaged for preinit"
 
 mkdir -p "$TMP/module" "$TMP/fakebin"
 unzip -q "$TMP/tr1inj.zip" -d "$TMP/module"
@@ -121,7 +141,12 @@ cmp "$TMP/ko/$KMI/tr1inj_proto.ko" "$TMP/module/preinit/kmod/tr1inj_proto.ko" \
     || fail "webroot/index.html is not installed under the module path"
 [[ -x "$TMP/module/webroot/bin/tr1inj_runner" ]] \
     || fail "webroot/bin/tr1inj_runner is not executable after install"
-pass "customize.sh selects the matching module and installs executable webroot"
+[[ -x "$TMP/module/preinit/bin/lkmloader" ]] \
+    || fail "preinit/bin/lkmloader is not executable after install"
+cmp "$TMP/fake-lkmloader" "$TMP/module/preinit/bin/lkmloader" \
+    || fail "customize.sh modified preinit/bin/lkmloader"
+grep -q 'lkmloader' "$TMP/install.log" || fail "customize.sh did not mention lkmloader"
+pass "customize.sh selects the matching module and installs executable webroot and lkmloader"
 
 cat > "$TMP/fakebin/uname" <<'EOF'
 #!/bin/sh
@@ -168,6 +193,7 @@ CUSTOM_RELEASE="6.12.97-android16-7-g49288a0ab172-dirty-4k"
     --kernel-source "$CUSTOM_SOURCE" \
     --kernel-commit "$CUSTOM_COMMIT" \
     --module-layout "0x63e1ce9f" \
+    --lkmloader "$TMP/fake-lkmloader" \
     --description "Experimental prototype for custom kernel (not a Zygisk module)." \
     --out "$TMP/tr1inj-custom.zip"
 
@@ -209,10 +235,19 @@ chmod +x "$TMP/fakebin/uname"
 }
 cmp "$TMP/ko/$KMI/tr1inj_proto.ko" "$TMP/module-custom/preinit/kmod/tr1inj_proto.ko" \
     || fail "custom customize.sh did not copy the module for preinit"
+[[ -x "$TMP/module-custom/preinit/bin/lkmloader" ]] \
+    || fail "custom customize.sh did not make preinit/bin/lkmloader executable"
 pass "customize.sh accepts the exact custom release"
 
 if "$SCRIPT" --version "$SHA" --out "$TMP/noko.zip" >/dev/null 2>&1; then
     fail "packaging without --ko unexpectedly succeeded"
+fi
+if "$SCRIPT" \
+    --version "$SHA" \
+    --ko "$KMI=$TMP/ko/$KMI/tr1inj_proto.ko" \
+    --release "$KMI=$RELEASE" \
+    --out "$TMP/noloader.zip" >/dev/null 2>&1; then
+    fail "packaging without --lkmloader unexpectedly succeeded"
 fi
 if "$SCRIPT" \
     --version "$SHA" \

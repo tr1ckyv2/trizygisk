@@ -11,6 +11,8 @@
     kernelSource: "?",
     kernelCommit: "?",
     moduleLayout: "-",
+    loadMethod: "lkmloader",
+    lkmloader: null,
     expectedConfig: {},
     kmis: []
   };
@@ -194,8 +196,19 @@
       META.moduleLayout !== "" ? META.moduleLayout.toLowerCase() : "";
   }
 
+  function loaderPath() {
+    return META.lkmloader && typeof META.lkmloader.path === "string" &&
+      META.lkmloader.path ? META.lkmloader.path : "preinit/bin/lkmloader";
+  }
+
+  function loaderSha() {
+    return META.lkmloader && typeof META.lkmloader.sha256 === "string" ?
+      META.lkmloader.sha256.toLowerCase() : "";
+  }
+
   function renderMeta() {
     $("version-badge").textContent = "v" + (META.version || "?");
+    $("m-loader").textContent = (META.loadMethod || "lkmloader") + " (" + loaderPath() + ")";
     $("m-kernel").textContent = ctx.release || "-";
     $("m-release").textContent = expectedReleases().join(" | ") || "-";
     $("m-module").textContent = ctx.loaded === undefined ? "-" :
@@ -308,6 +321,10 @@
     lines.push("webui_version=" + (META.webuiVersion || 1));
     lines.push("module_version=" + (META.version || "?"));
     lines.push("build_type=" + (META.buildType || "prod"));
+    lines.push("load_method=" + (META.loadMethod || "lkmloader"));
+    lines.push("lkmloader_path=" + loaderPath());
+    lines.push("lkmloader_sha256=" + (loaderSha() || "?"));
+    lines.push("lkmloader_size=" + (META.lkmloader && META.lkmloader.size ? META.lkmloader.size : "?"));
     lines.push("kernel_release=" + (ctx.release || "?"));
     lines.push("expected_release=" + (expectedReleases().join(",") || "?"));
     lines.push("kernel_source=" + (META.kernelSource || "?"));
@@ -453,9 +470,11 @@
     ctx.kmi = kmi || { kmi: "android16-6.12", sha256: "" };
     var kmiName = ctx.kmi.kmi;
     var koRel = "ko/" + kmiName + "/tr1inj_proto.ko";
+    var lPath = loaderPath();
     var files = [
       "module.prop",
       "preinit/preinit.conf",
+      lPath,
       "preinit/kmod/tr1inj_proto.ko",
       koRel,
       "webroot/index.html",
@@ -473,7 +492,7 @@
       "echo '--- module.prop ---'\n" +
       "cat \"$MODDIR/module.prop\" 2>/dev/null || true\n" +
       "echo '--- sha256 ---'\n" +
-      "for f in " + sq("preinit/kmod/tr1inj_proto.ko") + " " + sq(koRel) + "; do\n" +
+      "for f in " + sq("preinit/kmod/tr1inj_proto.ko") + " " + sq(koRel) + " " + sq(lPath) + "; do\n" +
       "  if [ -f \"$MODDIR/$f\" ]; then\n" +
       "    if command -v sha256sum >/dev/null 2>&1; then echo \"SHA $f $(sha256sum \"$MODDIR/$f\" 2>/dev/null | awk '{print $1}')\"; else echo \"SHA_UNAVAILABLE $f\"; fi\n" +
       "  fi\n" +
@@ -489,8 +508,9 @@
       if (s) hashes[s[1]] = s[2].toLowerCase();
     });
     var expectedSha = (kmi && kmi.sha256 ? String(kmi.sha256) : "").toLowerCase();
+    var expectedLoaderSha = loaderSha();
     var coreMissing = missing.filter(function (f) {
-      return f === "module.prop" || f === "preinit/kmod/tr1inj_proto.ko" || f === koRel;
+      return f === "module.prop" || f === "preinit/kmod/tr1inj_proto.ko" || f === koRel || f === lPath;
     });
     var webMissing = missing.filter(function (f) { return f.indexOf("webroot/") === 0; });
     var hashBad = [];
@@ -500,6 +520,9 @@
         hashBad.push(f + ": beklenen " + expectedSha.slice(0, 12) + "…, cihaz " + hashes[f].slice(0, 12) + "…");
       }
     });
+    if (hashes[lPath] && expectedLoaderSha && hashes[lPath] !== expectedLoaderSha) {
+      hashBad.push(lPath + ": beklenen " + expectedLoaderSha.slice(0, 12) + "…, cihaz " + hashes[lPath].slice(0, 12) + "…");
+    }
     var output = r.out;
     if (coreMissing.length || hashBad.length) {
       return {
@@ -519,7 +542,8 @@
     }
     return {
       status: "pass",
-      detail: "modül dosyaları var, SHA-256 eşleşiyor (KMI: " + kmiName + ")",
+      detail: "modül dosyaları var, SHA-256 eşleşiyor (KMI: " + kmiName +
+        ", lkmloader: " + String(hashes[lPath] || "?").slice(0, 12) + "…)",
       output: output
     };
   }
@@ -528,13 +552,24 @@
     var cmd = "cat " + sq(moduleDir + "/preinit/preinit.conf") + " 2>&1";
     var r = await execCapture(cmd);
     var content = r.out.trim();
-    if (r.rc === 0 && content === "insmod? kmod/tr1inj_proto.ko") {
-      return { status: "pass", detail: "preinit.conf: insmod? kmod/tr1inj_proto.ko", output: content };
+    if (r.rc === 0) {
+      var loaderLine = (content.match(/^\s*exec\??\s+.*\bbin\/lkmloader\b.*$/m) || [""])[0].trim();
+      if (loaderLine && content.indexOf("kmod/tr1inj_proto.ko") !== -1) {
+        return {
+          status: "pass",
+          detail: "preinit.conf: " + (META.loadMethod || "lkmloader") + " yükleme satırı: " + loaderLine,
+          output: content
+        };
+      }
+      if (content.indexOf("insmod") !== -1) {
+        return {
+          status: "warn",
+          detail: "preinit.conf eski insmod satırı içeriyor; lkmloader satırı yok",
+          output: content
+        };
+      }
     }
-    if (r.rc === 0 && content.indexOf("insmod") !== -1) {
-      return { status: "warn", detail: "preinit.conf beklenenden farklı: " + content, output: content };
-    }
-    return { status: "fail", detail: "preinit.conf okunamadı veya insmod içermiyor", output: content };
+    return { status: "fail", detail: "preinit.conf okunamadı veya lkmloader yükleme satırı yok", output: content };
   }
 
   async function stepDmesg() {
@@ -544,13 +579,23 @@
     }
     var all = r.out.split("\n");
     var trLines = all.filter(function (l) { return /tr1inj_proto/i.test(l) && !/loading out-of-tree/i.test(l); });
+    var loaderLines = all.filter(function (l) { return /lkmloader|ksu_preinit.*\[tr1inj_proto\]|loader:/i.test(l); });
+    var loaderRetry = loaderLines.filter(function (l) { return /retrying with kernel-required vermagic/i.test(l); });
+    var loaderFail = loaderLines.filter(function (l) {
+      if (/retrying with kernel-required vermagic/i.test(l)) return false;
+      if (/ksu_preinit.*\[tr1inj_proto\].*\bexec\b.*\bok\b/i.test(l) || /ksu_preinit.*\[tr1inj_proto\]:\s*(start|done)\s*$/i.test(l)) return false;
+      return /unresolved symbol|loader:\s*(open|read|cannot|invalid|memfd|seal|reopen|finit_module|init_module|ELF|symbol|unsupported|ENOEXEC|vermagic|error|failed|denied|not permitted)|exec\s+bin\/lkmloader\s+exited with [1-9]|exited with [1-9]|killed by signal|timed out|abort module|syntax error|too long|loader:.*Operation not permitted/i.test(l);
+    });
     var errRe = /disagrees about version|version magic|Unknown symbol|module verification|no symbol version|no extended symbol version|invalid module format|Exec format error|Protected symbol|insmod.*failed/i;
     var errLines = all.filter(function (l) { return errRe.test(l) && /tr1inj|module_layout/i.test(l); });
     var bugLines = all.filter(function (l) { return /BUG:|kernel panic|Oops|Call trace/i.test(l); });
     var critical = all.filter(function (l) {
+      if (/ksu_preinit.*\[tr1inj_proto\]/i.test(l)) {
+        if (/retrying with kernel-required vermagic/i.test(l)) return false;
+        return /loader:|exited with [1-9]|timed out|timeout|failed|error|abort|killed by signal/i.test(l);
+      }
       return (/tr1inj_proto/i.test(l) &&
         /(disagrees about version|Unknown symbol|version magic|module verification failed|no symbol version|invalid module format|Exec format error|Protected symbol|insmod.*failed)/i.test(l)) ||
-        /ksu_preinit:.*\[tr1inj_proto\]/i.test(l) ||
         /tr1inj_proto:.*failed/i.test(l);
     });
     var layoutDisagree = all.filter(function (l) { return /disagrees about version of symbol module_layout/i.test(l); });
@@ -558,13 +603,16 @@
     var noExt = all.filter(function (l) { return /no extended symbol version for module_layout/i.test(l); });
     var matched = [];
     var seen = {};
-    [trLines, errLines, critical, layoutDisagree, noExt, bugLines].forEach(function (list) {
+    [trLines, loaderLines, loaderFail, loaderRetry, errLines, critical, layoutDisagree, noExt, bugLines].forEach(function (list) {
       list.forEach(function (l) { if (!seen[l]) { seen[l] = true; matched.push(l); } });
     });
     var shown = matched.slice(0, 300);
     var outLines = [];
     outLines.push("dmesg_satir_sayisi=" + all.length);
     outLines.push("tr1inj_satirlari=" + trLines.length);
+    outLines.push("lkmloader_satirlari=" + loaderLines.length);
+    outLines.push("lkmloader_hata_satirlari=" + loaderFail.length);
+    outLines.push("lkmloader_vermagic_retry=" + (loaderRetry.length ? "yes" : "no"));
     outLines.push("kritik_hata_satirlari=" + critical.length);
     outLines.push("bug_satirlari=" + bugLines.length);
     outLines.push("tr1inj_ready=" + (ready ? "yes" : "no"));
@@ -582,7 +630,10 @@
     var detail;
     if (layoutDisagree.length) {
       status = "fail";
-      detail = "module_layout CRC uyuşmuyor: çekirdek 'disagrees about version of symbol module_layout' diyor";
+      detail = "module_layout CRC uyuşmuyor: çekirdek 'disagrees about version of symbol module_layout' diyor (lkmloader kullanılmamış olabilir)";
+    } else if (loaderFail.length) {
+      status = "fail";
+      detail = "lkmloader hatası: " + loaderFail[0].trim().slice(0, 180);
     } else if (critical.length) {
       status = "fail";
       detail = "tr1inj_proto yükleme hatası: " + critical[0].trim().slice(0, 180);
@@ -591,7 +642,8 @@
       detail = "dmesg içinde çekirdek hata satırı var (" + bugLines.length + " satır): " + bugLines[0].trim().slice(0, 140);
     } else if (ctx.loaded && ready) {
       status = "pass";
-      detail = "tr1inj_proto: ready görüldü; tr1inj_proto hata satırı yok";
+      detail = "tr1inj_proto: ready görüldü; tr1inj_proto hata satırı yok" +
+        (loaderRetry.length ? "; lkmloader vermagic'i düzelterek yükledi" : "");
     } else if (ctx.loaded) {
       status = "warn";
       detail = "modül yüklü; dmesg'de 'tr1inj_proto: ready' bulunamadı (log dönmüş olabilir)";
@@ -736,8 +788,9 @@
       };
     }
     return {
-      status: "fail",
-      detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected + " — bu .ko bu çekirdekte yüklenmez",
+      status: "warn",
+      detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected +
+        "; lkmloader module_layout kontrolünü atlar, yükleme yine denenir",
       output: koPath + "\n" + r.out
     };
   }
@@ -817,9 +870,9 @@
     await runStep("device", "Cihaz ve çekirdek bilgisi", stepDevice);
     await runStep("release", "Çekirdek release karşılaştırması", stepRelease);
     await runStep("module_loaded", "Modül yüklü mü? (/proc/modules, /dev/tr1inj, lsmod)", stepModuleLoaded);
-    await runStep("module_files", "Modül dosyaları, webroot ve SHA-256", stepModuleFiles);
-    await runStep("preinit", "preinit.conf içeriği", stepPreinit);
-    await runStep("dmesg", "dmesg: tr1inj_proto ve yükleme hataları", stepDmesg);
+    await runStep("module_files", "Modül dosyaları, lkmloader, webroot ve SHA-256", stepModuleFiles);
+    await runStep("preinit", "preinit.conf ve lkmloader yükleme yolu", stepPreinit);
+    await runStep("dmesg", "dmesg: tr1inj_proto, lkmloader ve yükleme hataları", stepDmesg);
     await runStep("config", "Çekirdek config karşılaştırması (/proc/config.gz)", stepConfig);
     await runStep("params", "Modül parametreleri ve build türü", stepParams);
     await runStep("device_layout", "Cihazdaki stok .ko module_layout CRC'si", stepDeviceLayout);
@@ -837,40 +890,51 @@
 
   function setButtonsDisabled(disabled) {
     $("btn-run").disabled = disabled;
-    $("btn-insmod").disabled = disabled || (ctx.loaded === true);
+    $("btn-load").disabled = disabled || (ctx.loaded === true);
   }
 
-  async function tryInsmode() {
+  async function tryLoader() {
     if (running) return;
     if (!hasBridge()) { showBridgeMissing(); return; }
     running = true;
     setButtonsDisabled(true);
-    setNote("insmod deneniyor…", "");
+    setNote("lkmloader deneniyor…", "");
     var kmiName = (ctx.kmi && ctx.kmi.kmi) ? ctx.kmi.kmi :
       ((META.kmis && META.kmis[0] && META.kmis[0].kmi) || "android16-6.12");
     var cmd =
       "MODDIR=" + sq(moduleDir) + "\n" +
       "KO=\"$MODDIR/preinit/kmod/tr1inj_proto.ko\"\n" +
       "if [ ! -f \"$KO\" ]; then KO=\"$MODDIR/ko/" + kmiName + "/tr1inj_proto.ko\"; fi\n" +
+      "LOADER=\"$MODDIR/" + loaderPath() + "\"\n" +
       "if [ ! -f \"$KO\" ]; then echo 'KO_MISSING'; exit 127; fi\n" +
-      "echo \"insmod $KO\"\n" +
-      "insmod \"$KO\" 2>&1; irc=$?\n" +
-      "echo \"insmod_rc=$irc\"\n" +
-      "dmesg 2>/dev/null | tail -n 80 | grep -E 'tr1inj_proto|module_layout|version magic|Unknown symbol|module verification|insmod' || true\n" +
-      "exit $irc";
+      "if [ ! -f \"$LOADER\" ]; then echo 'LOADER_MISSING'; exit 127; fi\n" +
+      "echo \"lkmloader $KO\"\n" +
+      "chmod 0755 \"$LOADER\" 2>/dev/null || true\n" +
+      "\"$LOADER\" \"$KO\" 2>&1; lrc=$?\n" +
+      "if [ \"$lrc\" = 126 ] || [ \"$lrc\" = 127 ]; then\n" +
+      "  echo 'fallback: /data/local/tmp'\n" +
+      "  cp -f \"$LOADER\" /data/local/tmp/tr1inj_lkmloader 2>/dev/null && chmod 0755 /data/local/tmp/tr1inj_lkmloader 2>/dev/null\n" +
+      "  if [ -x /data/local/tmp/tr1inj_lkmloader ]; then /data/local/tmp/tr1inj_lkmloader \"$KO\" 2>&1; lrc=$?; fi\n" +
+      "fi\n" +
+      "echo \"lkmloader_rc=$lrc\"\n" +
+      "dmesg 2>/dev/null | tail -n 100 | grep -E 'tr1inj_proto|lkmloader|loader:|module_layout|version magic|Unknown symbol|module verification' || true\n" +
+      "exit $lrc";
     var r = await execCapture(cmd);
-    var m = r.out.match(/insmod_rc=(\d+)/);
-    var irc = m ? parseInt(m[1], 10) : r.rc;
+    var m = r.out.match(/lkmloader_rc=(\d+)/);
+    var lrc = m ? parseInt(m[1], 10) : r.rc;
+    var missing = /LOADER_MISSING/.test(r.out) ? "lkmloader dosyası yok" :
+      (/KO_MISSING/.test(r.out) ? ".ko dosyası yok" : "");
     var res = {
-      id: "manual_insmod",
-      title: "Manuel insmod denemesi",
-      status: irc === 0 ? "pass" : "fail",
-      detail: irc === 0 ? "insmod başarılı; modül yüklendi" : "insmod başarısız (rc=" + irc + "); dmesg çıktısına bakın",
+      id: "manual_lkmloader",
+      title: "Manuel lkmloader denemesi",
+      status: lrc === 0 ? "pass" : "fail",
+      detail: lrc === 0 ? "lkmloader başarılı; modül yüklendi" :
+        (missing ? missing + " (rc=" + lrc + ")" : "lkmloader başarısız (rc=" + lrc + "); dmesg çıktısına bakın"),
       output: r.out
     };
     extraResults = [res];
     running = false;
-    setNote(irc === 0 ? "insmod başarılı; teşhis testleri yeniden çalıştırılıyor…" : "insmod başarısız; teşhis testleri yeniden çalıştırılıyor…", irc === 0 ? "ok" : "err");
+    setNote(lrc === 0 ? "lkmloader başarılı; teşhis testleri yeniden çalıştırılıyor…" : "lkmloader başarısız; teşhis testleri yeniden çalıştırılıyor…", lrc === 0 ? "ok" : "err");
     await runAll();
   }
 
@@ -972,7 +1036,7 @@
     initModuleInfo();
     renderMeta();
     $("btn-run").addEventListener("click", function () { runAll(); });
-    $("btn-insmod").addEventListener("click", function () { tryInsmode(); });
+    $("btn-load").addEventListener("click", function () { tryLoader(); });
     $("btn-copy").addEventListener("click", function () { copyLog(); });
     $("btn-save").addEventListener("click", function () { saveLog(); });
     renderResults();

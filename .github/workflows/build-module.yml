@@ -44,6 +44,22 @@ jobs:
       - name: Build device test binaries
         run: bash prototypes/task_work_inject/build/build-device-bins.sh --out dist/bin
 
+      - name: Install Android NDK
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$(find "$sdk_root/cmdline-tools" -type f -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$sdkmanager" ]]; then
+            echo "sdkmanager not found under $sdk_root/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null || true
+          "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$sdk_root/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Build lkmloader for preinit
+        run: bash prototypes/task_work_inject/build/build-lkmloader.sh --out dist/bin
+
       - name: Upload verifier
         uses: actions/upload-artifact@v4
         with:
@@ -181,6 +197,7 @@ jobs:
             --release "android16-6.12=$RELEASE" \
             --module-layout "$layout" \
             --build-type prod \
+            --lkmloader dist/bin/lkmloader \
             "${cfg_args[@]}" \
             --bin "tr1inj_runner=dist/bin/tr1inj_runner" \
             --bin "tr1inj_check=dist/bin/tr1inj_check" \
