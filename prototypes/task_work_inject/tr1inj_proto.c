@@ -82,13 +82,10 @@ static const u32 proto_shellcode[] = {
 typedef struct vm_area_struct *(*install_special_mapping_fn)(
 	struct mm_struct *mm, unsigned long addr, unsigned long len,
 	unsigned long vm_flags, const struct vm_special_mapping *spec);
-typedef int (*do_munmap_fn)(struct mm_struct *mm, unsigned long start,
-			    size_t len, struct list_head *uf);
 typedef bool (*task_work_cancel_fn)(struct task_struct *task,
 				    struct callback_head *cb);
 
 static install_special_mapping_fn install_special_mapping_p;
-static do_munmap_fn do_munmap_p;
 static task_work_cancel_fn task_work_cancel_p;
 
 static LIST_HEAD(proto_maps);
@@ -149,6 +146,7 @@ static void proto_map_release(struct proto_map *m)
 		m->page = NULL;
 	}
 	kfree(m);
+	module_put(THIS_MODULE);
 	if (atomic_dec_and_test(&proto_live_maps))
 		wake_up(&proto_maps_wq);
 }
@@ -338,19 +336,6 @@ static void proto_work_cb(struct callback_head *cb)
 	proto_map_put(m); /* work ref */
 }
 
-/* Drop a detached list ref after unmapping a still-live VMA. */
-static void proto_map_unmap_and_put(struct proto_map *m)
-{
-	if (!READ_ONCE(m->unmapped) && m->mm && mmget_not_zero(m->mm)) {
-		mmap_write_lock(m->mm);
-		if (!READ_ONCE(m->unmapped) && do_munmap_p)
-			do_munmap_p(m->mm, m->addr, PAGE_SIZE, NULL);
-		mmap_write_unlock(m->mm);
-		mmput(m->mm);
-	}
-	proto_map_put(m);
-}
-
 static long proto_inject(struct tr1inj_req *req)
 {
 	struct task_struct *task;
@@ -394,6 +379,12 @@ static long proto_inject(struct tr1inj_req *req)
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m) {
 		ret = -ENOMEM;
+		goto out_mm;
+	}
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(m);
+		m = NULL;
+		ret = -ENODEV;
 		goto out_mm;
 	}
 	atomic_inc(&proto_live_maps);
@@ -464,16 +455,16 @@ static long proto_inject(struct tr1inj_req *req)
 	proto_map_get(m); /* work ref */
 	ret = task_work_add(task, &m->work.cb, TWA_SIGNAL);
 	if (ret) {
+		/*
+		 * Do not tear down another mm's VMA here: do_munmap() updates
+		 * current->mm bookkeeping. Keep the map registered so the VMA
+		 * close hook releases it when the target mm is torn down.
+		 */
 		proto_map_put(m); /* work ref */
-		spin_lock(&proto_maps_lock);
-		list_del_init(&m->link);
-		m->listed = false;
-		spin_unlock(&proto_maps_lock);
-		if (do_munmap_p)
-			do_munmap_p(mm, addr, PAGE_SIZE, NULL);
-		proto_map_put(m); /* list ref */
 		mmap_write_unlock(mm);
-		proto_map_put(m); /* local ref */
+		proto_map_put(m); /* local ref, list ref stays */
+		pr_warn("tr1inj_proto: task_work_add(pid=%u) failed: %d\n",
+			req->pid, ret);
 		m = NULL;
 		goto out_mm;
 	}
@@ -543,11 +534,9 @@ static int __init proto_init(void)
 
 	install_special_mapping_p = (install_special_mapping_fn)
 		lookup_kallsyms_symbol("_install_special_mapping");
-	do_munmap_p = (do_munmap_fn)lookup_kallsyms_symbol("do_munmap");
 	task_work_cancel_p = (task_work_cancel_fn)
 		lookup_kallsyms_symbol("task_work_cancel");
-	if (!install_special_mapping_p || !do_munmap_p ||
-	    !task_work_cancel_p) {
+	if (!install_special_mapping_p || !task_work_cancel_p) {
 		pr_err("tr1inj_proto: cannot resolve memory helpers\n");
 		return -ENOENT;
 	}
@@ -589,28 +578,13 @@ static int __init proto_init(void)
 
 static void __exit proto_exit(void)
 {
-	struct proto_map *m;
-
 	misc_deregister(&proto_dev);
 	if (proto_numa_registered)
 		unregister_kretprobe(&proto_numa_kp);
 	unregister_kretprobe(&proto_smap_kp);
 	unregister_kretprobe(&proto_map_kp);
 
-	for (;;) {
-		spin_lock(&proto_maps_lock);
-		if (list_empty(&proto_maps)) {
-			spin_unlock(&proto_maps_lock);
-			break;
-		}
-		m = list_first_entry(&proto_maps, struct proto_map, link);
-		list_del_init(&m->link);
-		m->listed = false;
-		spin_unlock(&proto_maps_lock);
-		proto_map_unmap_and_put(m);
-	}
-
-	/* Wait until all map refs, including task_work callbacks, are gone. */
+	/* Each live map pins the module, so no map may remain here. */
 	wait_event(proto_maps_wq, atomic_read(&proto_live_maps) == 0);
 	pr_info("tr1inj_proto: unloaded\n");
 }
