@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -9,6 +10,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -232,6 +235,198 @@ static int read_lost(void)
 	return (int)strtoul(buf, NULL, 10);
 }
 
+struct rollup_vals {
+	unsigned long size, rss, pss, pss_dirty;
+	unsigned long shared_clean, shared_dirty;
+	unsigned long private_clean, private_dirty, referenced;
+	int has_size;
+};
+
+static int parse_rollup(const char *path, struct rollup_vals *v)
+{
+	char *buf, *line, *end;
+	int n, seen = 0;
+
+	memset(v, 0, sizeof(*v));
+	buf = read_all(path, &n);
+	if (!buf || n <= 0) {
+		free(buf);
+		return -1;
+	}
+	line = buf;
+	end = buf + n;
+	while (line < end) {
+		char *nl = memchr(line, '\n', (size_t)(end - line));
+
+		if (nl)
+			*nl = 0;
+		if (!strncmp(line, "Size:", 5)) {
+			v->size = strtoul(line + 5, NULL, 10);
+			v->has_size = 1;
+		} else if (!strncmp(line, "Rss:", 4)) {
+			v->rss = strtoul(line + 4, NULL, 10);
+			seen |= 1;
+		} else if (!strncmp(line, "Pss_Dirty:", 10)) {
+			v->pss_dirty = strtoul(line + 10, NULL, 10);
+		} else if (!strncmp(line, "Pss:", 4)) {
+			v->pss = strtoul(line + 4, NULL, 10);
+			seen |= 2;
+		} else if (!strncmp(line, "Shared_Clean:", 13)) {
+			v->shared_clean = strtoul(line + 13, NULL, 10);
+		} else if (!strncmp(line, "Shared_Dirty:", 13)) {
+			v->shared_dirty = strtoul(line + 13, NULL, 10);
+		} else if (!strncmp(line, "Private_Clean:", 14)) {
+			v->private_clean = strtoul(line + 14, NULL, 10);
+		} else if (!strncmp(line, "Private_Dirty:", 14)) {
+			v->private_dirty = strtoul(line + 14, NULL, 10);
+		} else if (!strncmp(line, "Referenced:", 11)) {
+			v->referenced = strtoul(line + 11, NULL, 10);
+			seen |= 4;
+		}
+		line = nl ? nl + 1 : end;
+	}
+	free(buf);
+	return seen == 7 ? 0 : -1;
+}
+
+static int rollup_equal(const struct rollup_vals *a,
+			const struct rollup_vals *b)
+{
+	return a->has_size == b->has_size && a->size == b->size &&
+	       a->rss == b->rss && a->pss == b->pss &&
+	       a->pss_dirty == b->pss_dirty &&
+	       a->shared_clean == b->shared_clean &&
+	       a->shared_dirty == b->shared_dirty &&
+	       a->private_clean == b->private_clean &&
+	       a->private_dirty == b->private_dirty &&
+	       a->referenced == b->referenced;
+}
+
+#define STAT_FIELD_COUNT 12
+static const int stat_fields[STAT_FIELD_COUNT] = {
+	26, 27, 28, 29, 30, 45, 46, 47, 48, 49, 50, 51
+};
+
+struct stat_vals {
+	unsigned long v[STAT_FIELD_COUNT];
+};
+
+static int parse_stat_selected(const char *path, struct stat_vals *s)
+{
+	char *buf, *rp, *tok, *save;
+	int n, field = 3, got = 0, i;
+
+	memset(s, 0, sizeof(*s));
+	buf = read_all(path, &n);
+	if (!buf || n <= 0) {
+		free(buf);
+		return -1;
+	}
+	rp = strrchr(buf, ')');
+	if (!rp) {
+		free(buf);
+		return -1;
+	}
+	for (tok = strtok_r(rp + 1, " \n", &save); tok;
+	     tok = strtok_r(NULL, " \n", &save), field++) {
+		for (i = 0; i < STAT_FIELD_COUNT; i++) {
+			if (stat_fields[i] == field) {
+				s->v[i] = strtoul(tok, NULL, 10);
+				got++;
+			}
+		}
+	}
+	free(buf);
+	return got == STAT_FIELD_COUNT ? 0 : -1;
+}
+
+static int stat_equal(const struct stat_vals *a, const struct stat_vals *b)
+{
+	int i;
+
+	for (i = 0; i < STAT_FIELD_COUNT; i++)
+		if (a->v[i] != b->v[i])
+			return 0;
+	return 1;
+}
+
+static int stat_any_in_range(const struct stat_vals *s, unsigned long hs,
+			     unsigned long he)
+{
+	int i;
+
+	for (i = 0; i < STAT_FIELD_COUNT; i++)
+		if (s->v[i] >= hs && s->v[i] < he)
+			return 1;
+	return 0;
+}
+
+static int map_files_check(const char *dirpath, unsigned long hs,
+			   unsigned long he, int *count, int *has_hidden,
+			   int *lookup_rc, int *lookup_errno)
+{
+	DIR *d;
+	struct dirent *de;
+	char name[64], path[256];
+	struct stat st;
+
+	*count = 0;
+	*has_hidden = 0;
+	snprintf(name, sizeof(name), "%lx-%lx", hs, he);
+	d = opendir(dirpath);
+	if (d) {
+		while ((de = readdir(d)) != NULL) {
+			if (!strcmp(de->d_name, ".") ||
+			    !strcmp(de->d_name, ".."))
+				continue;
+			(*count)++;
+			if (!strcmp(de->d_name, name))
+				*has_hidden = 1;
+		}
+		closedir(d);
+	}
+	snprintf(path, sizeof(path), "%s/%s", dirpath, name);
+	errno = 0;
+	*lookup_rc = lstat(path, &st);
+	*lookup_errno = errno;
+	return 0;
+}
+
+static ssize_t read_pagemap_one(const char *path, unsigned long addr,
+				uint64_t *val, uint64_t fill)
+{
+	int fd;
+	off_t off = (off_t)((addr >> 12) * 8);
+	ssize_t n;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	*val = fill;
+	if (lseek(fd, off, SEEK_SET) < 0) {
+		close(fd);
+		return -1;
+	}
+	n = read(fd, val, sizeof(*val));
+	close(fd);
+	return n;
+}
+
+static int buf_has_start(const char *buf, unsigned long addr)
+{
+	const char *line = buf;
+
+	while (line && *line) {
+		const char *nl = strchr(line, '\n');
+		unsigned long start = 0;
+
+		if (sscanf(line, "%lx", &start) == 1 && start == addr)
+			return 1;
+		line = nl ? nl + 1 : NULL;
+	}
+	return 0;
+}
+
 static int file_line_count(const char *path)
 {
 	int n, lines = 0;
@@ -334,7 +529,8 @@ static void dump_maps(const char *tag)
 }
 
 static int child_main(int info_fd, int hold_mode, int unmap_mode,
-		      int exec_mode, int procpaths_mode, int cmd_fd, int ack_fd)
+		      int exec_mode, int procpaths_mode, int procpaths2_mode,
+		      int cmd_fd, int ack_fd)
 {
 	struct child_info info;
 	int base_lines, base_rwxp, after_lines, after_rwxp;
@@ -342,12 +538,16 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 	int base_numa, after_numa;
 	unsigned long base_statm_size = 0, base_statm_data = 0;
 	unsigned long base_vmsize = 0, base_vmdata = 0;
+	struct rollup_vals base_rollup;
+	struct stat_vals base_stat;
 	int i;
 
 	if (setgid(10000) != 0 || setuid(10000) != 0) {
 		say("CHILD setuid failed errno=%d\n", errno);
 		return 2;
 	}
+	if (procpaths2_mode)
+		prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
 	{
 		struct sigaction sa;
 		memset(&sa, 0, sizeof(sa));
@@ -374,6 +574,13 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 		    status_vm("/proc/self/status", &base_vmsize,
 			      &base_vmdata) != 0) {
 			say("CHILD procpaths baseline failed\n");
+			return 2;
+		}
+	}
+	if (procpaths2_mode) {
+		if (parse_rollup("/proc/self/smaps_rollup", &base_rollup) != 0 ||
+		    parse_stat_selected("/proc/self/stat", &base_stat) != 0) {
+			say("CHILD procpaths2 baseline failed\n");
 			return 2;
 		}
 	}
@@ -409,6 +616,77 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 		say("CHILD timeout marker=0x%llx\n",
 		    (unsigned long long)marker);
 		return 3;
+	}
+	if (procpaths2_mode) {
+		struct rollup_vals after_rollup;
+		struct stat_vals after_stat;
+		uint64_t addr = 0, pmval = 0;
+		const uint64_t pminit = 0xAAAAAAAAAAAAAAAAULL;
+		unsigned long hs, he;
+		int mf_count, mf_has, mf_rc, mf_err;
+		int numa_avail = 0, numa_hidden = 0, res;
+		int r_ok, stat_ok, mf_ok, pm_ok, numa_ok = 1;
+		ssize_t pmn;
+		char *nbuf;
+		int nlen;
+		char rel;
+
+		if (read(cmd_fd, &addr, sizeof(addr)) != sizeof(addr)) {
+			say("CHILD procpaths2 addr read failed\n");
+			return 6;
+		}
+		hs = (unsigned long)addr;
+		he = hs + 4096;
+		if (parse_rollup("/proc/self/smaps_rollup", &after_rollup) != 0 ||
+		    parse_stat_selected("/proc/self/stat", &after_stat) != 0) {
+			say("CHILD procpaths2 read failed\n");
+			return 6;
+		}
+		r_ok = rollup_equal(&base_rollup, &after_rollup);
+		stat_ok = stat_equal(&base_stat, &after_stat) &&
+			  !stat_any_in_range(&after_stat, hs, he);
+		map_files_check("/proc/self/map_files", hs, he, &mf_count,
+				&mf_has, &mf_rc, &mf_err);
+		mf_ok = !mf_has && mf_rc == -1 && mf_err == ENOENT;
+		pmn = read_pagemap_one("/proc/self/pagemap", (unsigned long)addr,
+					&pmval, pminit);
+		pm_ok = (pmn == 0 && pmval == pminit);
+		nbuf = read_all("/proc/self/numa_maps", &nlen);
+		if (!nbuf || nlen <= 0) {
+			numa_avail = 0;
+			free(nbuf);
+		} else {
+			numa_avail = 1;
+			numa_hidden = buf_has_start(nbuf, hs);
+			free(nbuf);
+		}
+		if (numa_avail && numa_hidden)
+			numa_ok = 0;
+		say("CHILD procpaths2 rollup rss_delta=%ld pss_delta=%ld private_clean_delta=%ld referenced_delta=%ld shared_clean_delta=%ld private_dirty_delta=%ld ok=%d\n",
+		    (long)(after_rollup.rss - base_rollup.rss),
+		    (long)(after_rollup.pss - base_rollup.pss),
+		    (long)(after_rollup.private_clean - base_rollup.private_clean),
+		    (long)(after_rollup.referenced - base_rollup.referenced),
+		    (long)(after_rollup.shared_clean - base_rollup.shared_clean),
+		    (long)(after_rollup.private_dirty - base_rollup.private_dirty),
+		    r_ok);
+		say("CHILD procpaths2 stat startstack=0x%lx kstkesp=0x%lx kstkeip=0x%lx in_hidden=%d ok=%d\n",
+		    base_stat.v[2], base_stat.v[3], base_stat.v[4],
+		    stat_any_in_range(&after_stat, hs, he), stat_ok);
+		say("CHILD procpaths2 map_files count=%d hidden_entry=%d lookup_rc=%d lookup_errno=%d ok=%d\n",
+		    mf_count, mf_has, mf_rc, mf_err, mf_ok);
+		say("CHILD procpaths2 pagemap n=%ld buf_untouched=%d ok=%d\n",
+		    (long)pmn, pmval == pminit, pm_ok);
+		say("CHILD procpaths2 numa_maps avail=%d hidden_entry=%d\n",
+		    numa_avail, numa_hidden);
+		res = (r_ok && stat_ok && mf_ok && pm_ok && numa_ok) ? 0 : 1;
+		if (write(ack_fd, &res, sizeof(res)) != sizeof(res)) {
+			say("CHILD procpaths2 ack write failed\n");
+			return 6;
+		}
+		if (read(cmd_fd, &rel, 1) != 1)
+			return 6;
+		return res ? 9 : 0;
 	}
 	if (procpaths_mode) {
 		unsigned long ssize = 0, sdata = 0, vsize = 0, vdata = 0;
@@ -580,9 +858,11 @@ int main(int argc, char **argv)
 {
 	int fd, pfd[2], cmd[2], ack[2], status;
 	int hold_mode = 0, unmap_mode = 0, failtw_mode = 0, exec_mode = 0;
-	int race_mode = 0, procpaths_mode = 0;
+	int race_mode = 0, procpaths_mode = 0, procpaths2_mode = 0;
 	int child_rc = -1;
 	unsigned long rb_size = 0, rb_data = 0, rb_vmsize = 0, rb_vmdata = 0;
+	struct rollup_vals root_base_rollup, root_after_rollup;
+	struct stat_vals root_base_stat, root_after_stat;
 	pid_t pid;
 	struct child_info info;
 	struct tr1inj_req req;
@@ -608,6 +888,8 @@ int main(int argc, char **argv)
 		failtw_mode = 1;
 	if (argc > 1 && !strcmp(argv[1], "--procpaths"))
 		procpaths_mode = 1;
+	if (argc > 1 && !strcmp(argv[1], "--procpaths2"))
+		procpaths2_mode = 1;
 	fd = open("/dev/tr1inj", O_RDONLY);
 	if (fd < 0) {
 		printf("FAIL open /dev/tr1inj errno=%d (%s)\n", errno,
@@ -651,7 +933,7 @@ int main(int argc, char **argv)
 		close(ack[0]);
 		_exit(child_main(pfd[1], hold_mode, unmap_mode,
 				 race_mode ? 2 : exec_mode, procpaths_mode,
-				 cmd[0], ack[1]));
+				 procpaths2_mode, cmd[0], ack[1]));
 	}
 	close(pfd[1]);
 	close(cmd[0]);
@@ -679,6 +961,24 @@ int main(int argc, char **argv)
 		snprintf(mpath, sizeof(mpath), "/proc/%d/status", pid);
 		if (status_vm(mpath, &rb_vmsize, &rb_vmdata) != 0) {
 			printf("FAIL root baseline status\n");
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+	}
+	if (procpaths2_mode) {
+		char mpath[64];
+
+		snprintf(mpath, sizeof(mpath), "/proc/%d/smaps_rollup", pid);
+		if (parse_rollup(mpath, &root_base_rollup) != 0) {
+			printf("FAIL root baseline smaps_rollup\n");
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		snprintf(mpath, sizeof(mpath), "/proc/%d/stat", pid);
+		if (parse_stat_selected(mpath, &root_base_stat) != 0) {
+			printf("FAIL root baseline stat\n");
 			kill(pid, SIGKILL);
 			waitpid(pid, NULL, 0);
 			return 1;
@@ -792,6 +1092,114 @@ int main(int argc, char **argv)
 			waitpid(pid, NULL, 0);
 			return 1;
 		}
+	}
+	if (procpaths2_mode) {
+		uint64_t addr = (uint64_t)req.addr, pmval = 0;
+		unsigned long hs = (unsigned long)addr, he = hs + 4096;
+		char mpath[64], *nbuf;
+		int nlen, mf_count = 0, mf_has = 0, mf_rc = 0, mf_err = 0;
+		int numa_avail = 0, numa_present = 0, lost;
+		int raw_r, raw_stat, raw_pm, ok_ret;
+		ssize_t pmn;
+		char rel = 1;
+
+		if (write(cmd[1], &addr, sizeof(addr)) != sizeof(addr)) {
+			printf("FAIL procpaths2 addr write errno=%d\n", errno);
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		if (read(ack[0], &child_rc, sizeof(child_rc)) !=
+		    sizeof(child_rc)) {
+			printf("FAIL procpaths2 ack read\n");
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		snprintf(mpath, sizeof(mpath), "/proc/%d/smaps_rollup", pid);
+		if (parse_rollup(mpath, &root_after_rollup) != 0) {
+			printf("FAIL root smaps_rollup read\n");
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		snprintf(mpath, sizeof(mpath), "/proc/%d/stat", pid);
+		if (parse_stat_selected(mpath, &root_after_stat) != 0) {
+			printf("FAIL root stat read\n");
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		snprintf(mpath, sizeof(mpath), "/proc/%d/map_files", pid);
+		map_files_check(mpath, hs, he, &mf_count, &mf_has, &mf_rc,
+				&mf_err);
+		snprintf(mpath, sizeof(mpath), "/proc/%d/pagemap", pid);
+		pmn = read_pagemap_one(mpath, (unsigned long)addr, &pmval, 0);
+		snprintf(mpath, sizeof(mpath), "/proc/%d/numa_maps", pid);
+		nbuf = read_all(mpath, &nlen);
+		if (nbuf && nlen > 0) {
+			numa_avail = 1;
+			numa_present = buf_has_start(nbuf, hs);
+		}
+		free(nbuf);
+		if (write(cmd[1], &rel, 1) != 1) {
+			printf("FAIL procpaths2 release write\n");
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		close(cmd[1]);
+		close(ack[0]);
+		close(fd);
+		raw_r = (long)(root_after_rollup.rss - root_base_rollup.rss) == 4 &&
+			(long)(root_after_rollup.pss - root_base_rollup.pss) == 4 &&
+			(long)(root_after_rollup.private_clean -
+			       root_base_rollup.private_clean) == 4 &&
+			(long)(root_after_rollup.referenced -
+			       root_base_rollup.referenced) == 4 &&
+			(long)(root_after_rollup.shared_clean -
+			       root_base_rollup.shared_clean) == 0 &&
+			(long)(root_after_rollup.private_dirty -
+			       root_base_rollup.private_dirty) == 0 &&
+			(long)(root_after_rollup.pss_dirty -
+			       root_base_rollup.pss_dirty) == 0;
+		raw_stat = stat_equal(&root_base_stat, &root_after_stat);
+		raw_pm = (pmn == 8 && pmval != 0);
+		printf("ROOT procpaths2 rollup rss_delta=%ld pss_delta=%ld private_clean_delta=%ld referenced_delta=%ld shared_clean_delta=%ld private_dirty_delta=%ld raw_visible=%d\n",
+		       (long)(root_after_rollup.rss - root_base_rollup.rss),
+		       (long)(root_after_rollup.pss - root_base_rollup.pss),
+		       (long)(root_after_rollup.private_clean -
+			      root_base_rollup.private_clean),
+		       (long)(root_after_rollup.referenced -
+			      root_base_rollup.referenced),
+		       (long)(root_after_rollup.shared_clean -
+			      root_base_rollup.shared_clean),
+		       (long)(root_after_rollup.private_dirty -
+			      root_base_rollup.private_dirty),
+		       raw_r);
+		printf("ROOT procpaths2 stat startstack=0x%lx kstkesp=0x%lx kstkeip=0x%lx raw_visible=%d\n",
+		       root_after_stat.v[2], root_after_stat.v[3],
+		       root_after_stat.v[4], raw_stat);
+		printf("ROOT procpaths2 map_files count=%d hidden_entry=%d lookup_rc=%d lookup_errno=%d raw_note=special_mapping_no_vm_file\n",
+		       mf_count, mf_has, mf_rc, mf_err);
+		printf("ROOT procpaths2 pagemap n=%ld entry=0x%llx raw_visible=%d\n",
+		       (long)pmn, (unsigned long long)pmval, raw_pm);
+		printf("ROOT procpaths2 numa_maps avail=%d raw_present=%d\n",
+		       numa_avail, numa_present);
+		lost = read_lost();
+		printf("ROOT hide_lost=%d lost_ok=%d\n", lost, lost == 0);
+		if (waitpid(pid, &status, 0) < 0) {
+			printf("FAIL waitpid errno=%d\n", errno);
+			return 1;
+		}
+		printf("ROOT procpaths2 child_rc=%d exited=%d code=%d\n",
+		       child_rc, WIFEXITED(status),
+		       WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+		ok_ret = child_rc == 0 && WIFEXITED(status) &&
+			 WEXITSTATUS(status) == 0 && raw_r && raw_stat && raw_pm &&
+			 !mf_has && mf_rc == -1 && mf_err == ENOENT &&
+			 (!numa_avail || numa_present) && lost == 0;
+		return ok_ret ? 0 : 1;
 	}
 	if (procpaths_mode) {
 		uint64_t addr = (uint64_t)req.addr;
