@@ -18,6 +18,32 @@ use kernel::prelude::*;
 mod bridge;
 mod mount_policy;
 
+unsafe extern "C" {
+    fn kernel_lkm_sysfs_hide();
+    fn kernel_lkm_sysfs_exit();
+}
+
+/// Retires this module's `/sys/module/kernel_lkm` tree and frees the
+/// detached private metadata on drop. Module/path/process hiding for
+/// Tr1Hook belongs to Kasumi Next.
+struct SysfsHiding;
+
+impl SysfsHiding {
+    fn hide() -> Self {
+        // SAFETY: called once from module init after sysfs setup, before
+        // module_exit can run.
+        unsafe { kernel_lkm_sysfs_hide() };
+        Self
+    }
+}
+
+impl Drop for SysfsHiding {
+    fn drop(&mut self) {
+        // SAFETY: called once from module_exit after init succeeded.
+        unsafe { kernel_lkm_sysfs_exit() };
+    }
+}
+
 module! {
     type: LinkerModule,
     name: "kernel_lkm",
@@ -28,6 +54,7 @@ module! {
 
 struct LinkerModule {
     _miscdev: Pin<KBox<MiscDeviceRegistration<bridge::LinkerDevice>>>,
+    _sysfs_hiding: SysfsHiding,
 }
 
 impl kernel::Module for LinkerModule {
@@ -43,6 +70,11 @@ impl kernel::Module for LinkerModule {
             GFP_KERNEL,
         )?;
 
-        Ok(Self { _miscdev: miscdev })
+        let sysfs_hiding = SysfsHiding::hide();
+
+        Ok(Self {
+            _miscdev: miscdev,
+            _sysfs_hiding: sysfs_hiding,
+        })
     }
 }

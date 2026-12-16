@@ -3,7 +3,20 @@
 # Composite module: Kbuild compiles src/lib.rs with its Rust rules and links
 # the resulting object into the loadable kernel_lkm.ko.
 obj-m := kernel_lkm.o
-kernel_lkm-y := src/lib.o
+kernel_lkm-y := src/lib.o src/module_sysfs.o
+
+# module sysfs metadata is private to the target kernel. Probe the allocation
+# layout so the cleanup matches the kernel that loads this module.
+kernel-lkm-module-sysfs-src := $(srctree)/kernel/module/sysfs.c
+ifeq ($(wildcard $(kernel-lkm-module-sysfs-src)),)
+kernel-lkm-module-sysfs-src := $(srctree)/kernel/module.c
+endif
+ifneq ($(shell sed -n '/^struct module_notes_attrs {/,/^};/p' $(kernel-lkm-module-sysfs-src) | grep -c 'struct attribute_group grp'),0)
+CFLAGS_src/module_sysfs.o += -DKERNEL_LKM_MODULE_NOTES_USE_GROUP
+endif
+ifneq ($(shell grep -c 'kfree(sect_attrs->grp.bin_attrs)' $(kernel-lkm-module-sysfs-src)),0)
+CFLAGS_src/module_sysfs.o += -DKERNEL_LKM_MODULE_SECT_SEPARATE_BIN_ATTRS
+endif
 
 KERNEL_VERSION_OK := $(shell [ "$(VERSION)" -gt 6 ] || { [ "$(VERSION)" -eq 6 ] && [ "$(PATCHLEVEL)" -ge 12 ]; } && echo y)
 
