@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -209,7 +210,8 @@ static void dump_maps(const char *tag)
 	say("MAPS %s END\n", tag);
 }
 
-static int child_main(int info_fd, int hold_mode)
+static int child_main(int info_fd, int hold_mode, int unmap_mode,
+		      int cmd_fd, int ack_fd)
 {
 	struct child_info info;
 	int base_lines, base_rwxp, after_lines, after_rwxp;
@@ -279,6 +281,28 @@ static int child_main(int info_fd, int hold_mode)
 		return 4;
 	}
 	dump_maps("CHILD_AFTER");
+	if (unmap_mode) {
+		uint64_t addr = 0;
+		int rc, e;
+
+		if (read(cmd_fd, &addr, sizeof(addr)) != sizeof(addr)) {
+			say("CHILD unmap addr read failed\n");
+			return 6;
+		}
+		errno = 0;
+		rc = munmap((void *)(uintptr_t)addr, 4096);
+		e = errno;
+		say("CHILD munmap addr=0x%llx rc=%d errno=%d\n",
+		    (unsigned long long)addr, rc, e);
+		if (write(ack_fd, &rc, sizeof(rc)) != sizeof(rc)) {
+			say("CHILD unmap ack write failed\n");
+			return 6;
+		}
+		say("CHILD unmap hold alive pid=%d\n", getpid());
+		for (i = 0; i < 4; i++)
+			sleep(1);
+		return rc == 0 ? 0 : 7;
+	}
 	if (hold_mode) {
 		say("CHILD hold alive pid=%d\n", getpid());
 		for (i = 0; i < 3; i++)
@@ -353,7 +377,7 @@ static int root_file_check(pid_t pid, unsigned long injected, const char *kind)
 
 int main(int argc, char **argv)
 {
-	int fd, pfd[2], status, hold_mode = 0;
+	int fd, pfd[2], cmd[2], ack[2], status, hold_mode = 0, unmap_mode = 0;
 	pid_t pid;
 	struct child_info info;
 	struct tr1inj_req req;
@@ -362,6 +386,8 @@ int main(int argc, char **argv)
 	setbuf(stdout, NULL);
 	if (argc > 1 && !strcmp(argv[1], "--hold"))
 		hold_mode = 1;
+	if (argc > 1 && !strcmp(argv[1], "--unmap"))
+		unmap_mode = 1;
 	fd = open("/dev/tr1inj", O_RDONLY);
 	if (fd < 0) {
 		printf("FAIL open /dev/tr1inj errno=%d (%s)\n", errno,
@@ -380,7 +406,7 @@ int main(int argc, char **argv)
 		close(fd);
 		return 1;
 	}
-	if (pipe(pfd) != 0) {
+	if (pipe(pfd) != 0 || pipe(cmd) != 0 || pipe(ack) != 0) {
 		printf("FAIL pipe errno=%d\n", errno);
 		return 1;
 	}
@@ -392,9 +418,13 @@ int main(int argc, char **argv)
 	if (pid == 0) {
 		close(fd);
 		close(pfd[0]);
-		_exit(child_main(pfd[1], hold_mode));
+		close(cmd[1]);
+		close(ack[0]);
+		_exit(child_main(pfd[1], hold_mode, unmap_mode, cmd[0], ack[1]));
 	}
 	close(pfd[1]);
+	close(cmd[0]);
+	close(ack[1]);
 	if (read(pfd[0], &info, sizeof(info)) != sizeof(info)) {
 		printf("FAIL child info read\n");
 		kill(pid, SIGKILL);
@@ -425,6 +455,28 @@ int main(int argc, char **argv)
 		printf("ROOT raw maps visibility check failed\n");
 	if (root_numa_check(pid, (unsigned long)req.addr) < 0)
 		printf("ROOT numa_maps unavailable\n");
+	if (unmap_mode) {
+		uint64_t addr = (uint64_t)req.addr;
+		int rc = -1;
+
+		if (write(cmd[1], &addr, sizeof(addr)) != sizeof(addr)) {
+			printf("FAIL unmap addr write errno=%d\n", errno);
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		if (read(ack[0], &rc, sizeof(rc)) != sizeof(rc)) {
+			printf("FAIL unmap ack read\n");
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		close(cmd[1]);
+		close(ack[0]);
+		printf("ROOT unmap ack pid=%d addr=0x%llx rc=%d leaving alive for rmmod\n",
+		       pid, (unsigned long long)addr, rc);
+		return rc == 0 ? 0 : 1;
+	}
 	if (hold_mode) {
 		printf("ROOT hold leaving pid=%d alive for rmmod\n", pid);
 		return 0;
