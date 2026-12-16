@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-and-kmi:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Cargo tests
+        run: cargo test --workspace --locked
+
+      - name: Run Cargo check
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run KMI whitelist check script
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          mkdir -p "$work/kdir/gki/aarch64/symbols"
+          printf '%s\n' 'allowed_symbol' 'second_allowed_symbol' \
+            > "$work/kdir/gki/aarch64/symbols/whitelist"
+
+          cat > "$work/allowed.c" <<'EOF'
+          extern void allowed_symbol(void);
+          void allowed_fixture(void) { allowed_symbol(); }
+          EOF
+          cc -c -o "$work/allowed.o" "$work/allowed.c"
+
+          # The script must pass when every imported symbol is whitelisted.
+          python3 kernel_lkm/check_kmi_whitelist.py \
+            --module "$work/allowed.o" --kdir "$work/kdir" --arch arm64
+
+          cat > "$work/blocked.c" <<'EOF'
+          extern void allowed_symbol(void);
+          extern void blocked_symbol(void);
+          void blocked_fixture(void) { allowed_symbol(); blocked_symbol(); }
+          EOF
+          cc -c -o "$work/blocked.o" "$work/blocked.c"
+
+          # The script must reject an import outside the KMI whitelist.
+          set +e
+          python3 kernel_lkm/check_kmi_whitelist.py \
+            --module "$work/blocked.o" --kdir "$work/kdir" --arch arm64
+          rc=$?
+          set -e
+          if [ "$rc" -ne 1 ]; then
+            echo "expected KMI whitelist check to exit 1, got $rc" >&2
+            exit 1
+          fi
