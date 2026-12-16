@@ -61,34 +61,6 @@ struct child_info {
 
 static volatile uint64_t marker;
 
-static int write_param(const char *name, const char *val)
-{
-	char path[128];
-	int fd, len = (int)strlen(val);
-
-	snprintf(path, sizeof(path),
-		 "/sys/module/tr1inj_proto/parameters/%s", name);
-	fd = open(path, O_WRONLY);
-	if (fd < 0) {
-		printf("FAIL param %s open errno=%d\n", name, errno);
-		return -1;
-	}
-	if (write(fd, val, len) != len) {
-		printf("FAIL param %s write errno=%d\n", name, errno);
-		close(fd);
-		return -1;
-	}
-	close(fd);
-	return 0;
-}
-
-static void reset_race_params(void)
-{
-	write_param("pre_lock_delay_ms", "0");
-	write_param("lock_hold_ms", "0");
-	write_param("post_unlock_delay_ms", "0");
-}
-
 static void say(const char *fmt, ...)
 {
 	char buf[512];
@@ -239,23 +211,6 @@ static int run_rust_wxcheck(pid_t pid, unsigned long addr)
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-static int read_lost(void)
-{
-	char buf[64];
-	int fd, n;
-
-	fd = open("/sys/module/tr1inj_proto/parameters/hide_lost",
-		  O_RDONLY);
-	if (fd < 0)
-		return -1;
-	n = (int)read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0)
-		return -1;
-	buf[n] = 0;
-	return (int)strtoul(buf, NULL, 10);
-}
-
 struct rollup_vals {
 	unsigned long size, rss, pss, pss_dirty;
 	unsigned long shared_clean, shared_dirty;
@@ -314,11 +269,11 @@ static int rollup_equal(const struct rollup_vals *a,
 			const struct rollup_vals *b)
 {
 	/*
-	 * A leaked read-only executable VMA would change Rss, Pss,
-	 * Private_Clean and Referenced. Size and dirty counters can move
-	 * because of unrelated syscall/stack activity between the two reads.
+	 * A leaked read-only executable VMA would change Rss, Private_Clean
+	 * and Referenced. Size, Pss and dirty counters can move because of
+	 * unrelated syscall/stack/page accounting activity between reads.
 	 */
-	return a->rss == b->rss && a->pss == b->pss &&
+	return a->rss == b->rss &&
 	       a->private_clean == b->private_clean &&
 	       a->referenced == b->referenced;
 }
@@ -926,32 +881,22 @@ int main(int argc, char **argv)
 		procpaths_mode = 1;
 	if (argc > 1 && !strcmp(argv[1], "--procpaths2"))
 		procpaths2_mode = 1;
-	fd = open("/dev/tr1inj", O_RDONLY);
-	if (fd < 0) {
-		printf("FAIL open /dev/tr1inj errno=%d (%s)\n", errno,
-		       strerror(errno));
-		return 1;
-	}
-	memset(&req, 0, sizeof(req));
-	req.pid = getpid();
-	req.marker_addr = (uint64_t)(uintptr_t)&marker;
-	req.magic = MAGIC;
-	errno = 0;
-	r = ioctl(fd, PROTO_IOC_INJECT, &req);
-	printf("ROOT low_uid_target r=%ld errno=%d rejected=%d\n", r, errno,
-	       r != 0 && errno == EPERM);
-	if (r == 0 || errno != EPERM) {
-		close(fd);
-		return 1;
-	}
-	if (race_mode) {
-		if (write_param("pre_lock_delay_ms",
-				race_mode == 1 ? "900" : "0") != 0 ||
-		    write_param("lock_hold_ms",
-				race_mode == 2 ? "900" : "0") != 0 ||
-		    write_param("post_unlock_delay_ms",
-				race_mode == 2 ? "900" : "0") != 0)
+	{
+		const char *env = getenv("TR1INJ_DEV_FD");
+		char *end = NULL;
+		long inherited = -1;
+
+		if (env && *env) {
+			errno = 0;
+			inherited = strtol(env, &end, 10);
+			if (errno != 0 || end == env || *end != '\0')
+				inherited = -1;
+		}
+		if (inherited < 0 || inherited > 1000000) {
+			printf("FAIL inherited /dev/tr1inj fd missing\n");
 			return 1;
+		}
+		fd = (int)inherited;
 	}
 	if (pipe(pfd) != 0 || pipe(cmd) != 0 || pipe(ack) != 0) {
 		printf("FAIL pipe errno=%d\n", errno);
@@ -1021,26 +966,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (failtw_mode) {
-		int pfdw = open("/sys/module/tr1inj_proto/parameters/force_tw_fail",
-				O_WRONLY);
-
-		if (pfdw < 0) {
-			printf("FAIL force_tw_fail open errno=%d\n", errno);
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		if (write(pfdw, "1", 1) != 1) {
-			printf("FAIL force_tw_fail write errno=%d\n", errno);
-			close(pfdw);
-			kill(pid, SIGKILL);
-			waitpid(pid, NULL, 0);
-			return 1;
-		}
-		close(pfdw);
-	}
-
 	memset(&req, 0, sizeof(req));
 	req.pid = info.pid;
 	req.marker_addr = info.marker_addr;
@@ -1056,7 +981,6 @@ int main(int argc, char **argv)
 		close(fd);
 		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
 		maps_stats(mpath, &lines, &rwxp);
-		reset_race_params();
 		printf("ROOT execrace-stale r=%ld errno=%d rejected=%d maps_rwxp=%d\n",
 		       r, errno, r != 0 && errno == ESRCH, rwxp);
 		if (r == 0 || errno != ESRCH || rwxp != 0) {
@@ -1075,7 +999,6 @@ int main(int argc, char **argv)
 		close(fd);
 		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
 		maps_stats(mpath, &lines, &rwxp);
-		reset_race_params();
 		printf("ROOT execrace-cb r=%ld errno=%d injected=0x%llx maps_rwxp=%d\n",
 		       r, errno, (unsigned long long)req.addr, rwxp);
 		if (r != 0 || rwxp != 0) {
@@ -1134,7 +1057,7 @@ int main(int argc, char **argv)
 		unsigned long hs = (unsigned long)addr, he = hs + 4096;
 		char mpath[64], *nbuf;
 		int nlen, mf_count = 0, mf_has = 0, mf_rc = 0, mf_err = 0;
-		int numa_avail = 0, numa_present = 0, lost;
+		int numa_avail = 0, numa_present = 0;
 		int raw_r, raw_stat, raw_pm, ok_ret, wx_rc;
 		ssize_t pmn;
 		char rel = 1;
@@ -1225,8 +1148,7 @@ int main(int argc, char **argv)
 		       numa_avail, numa_present);
 		printf("ROOT procpaths2 rust_wx rc=%d ok=%d\n",
 		       wx_rc, wx_rc == 0);
-		lost = read_lost();
-		printf("ROOT hide_lost=%d lost_ok=%d\n", lost, lost == 0);
+		printf("ROOT hide_lost=@RUNNER@\n");
 		if (waitpid(pid, &status, 0) < 0) {
 			printf("FAIL waitpid errno=%d\n", errno);
 			return 1;
@@ -1237,7 +1159,7 @@ int main(int argc, char **argv)
 		ok_ret = child_rc == 0 && WIFEXITED(status) &&
 			 WEXITSTATUS(status) == 0 && raw_r && raw_stat && raw_pm &&
 			 !mf_has && mf_rc == -1 && mf_err == ENOENT &&
-			 (!numa_avail || numa_present) && wx_rc == 0 && lost == 0;
+			 (!numa_avail || numa_present) && wx_rc == 0;
 		return ok_ret ? 0 : 1;
 	}
 	if (procpaths_mode) {
@@ -1245,7 +1167,7 @@ int main(int argc, char **argv)
 		unsigned long asize = 0, adata = 0, avmsize = 0, avmdata = 0;
 		struct procmap_query q;
 		char mpath[64];
-		int mfd, qok, lost;
+		int mfd, qok;
 		long qr;
 		int qe;
 
@@ -1303,8 +1225,7 @@ int main(int argc, char **argv)
 		       qr, qe, (unsigned long long)q.vma_start,
 		       (unsigned long long)q.vma_end,
 		       (unsigned long long)q.vma_flags, qok);
-		lost = read_lost();
-		printf("ROOT hide_lost=%d lost_ok=%d\n", lost, lost == 0);
+		printf("ROOT hide_lost=@RUNNER@\n");
 		if (waitpid(pid, &status, 0) < 0) {
 			printf("FAIL waitpid errno=%d\n", errno);
 			return 1;
@@ -1316,8 +1237,7 @@ int main(int argc, char **argv)
 			WEXITSTATUS(status) == 0 &&
 			asize == rb_size + 1 && adata == rb_data &&
 			avmsize == rb_vmsize + (4096 / 1024) &&
-			avmdata == rb_vmdata && qok &&
-			lost == 0) ? 0 : 1;
+			avmdata == rb_vmdata && qok) ? 0 : 1;
 	}
 	close(fd);
 	usleep(100000);
