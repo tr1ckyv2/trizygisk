@@ -43,6 +43,9 @@
 #include <linux/kthread.h>
 #include <linux/workqueue.h>
 #include <linux/delay.h>
+#include <linux/percpu.h>
+#include <linux/moduleparam.h>
+#include <linux/string.h>
 #include <asm/cacheflush.h>
 #include <asm/processor.h>
 
@@ -248,20 +251,39 @@ struct seq_show_data {
 	bool hide;
 };
 
-static bool proto_reader_hides(const struct seq_file *m)
+static bool proto_file_hides(const struct file *file)
 {
-	const struct file *file;
 	const struct cred *cred;
 
-	if (!m)
-		return false;
-	file = READ_ONCE(m->file);
 	if (!file)
 		return false;
 	cred = READ_ONCE(file->f_cred);
 	if (!cred)
 		return false;
 	return __kuid_val(cred->fsuid) >= PROTO_HIDE_MIN_UID;
+}
+
+static bool proto_reader_hides(const struct seq_file *m)
+{
+	if (!m)
+		return false;
+	return proto_file_hides(READ_ONCE(m->file));
+}
+
+static unsigned int proto_hidden_pages(struct mm_struct *mm)
+{
+	struct proto_map *m;
+	unsigned int pages = 0;
+
+	if (!mm)
+		return 0;
+	spin_lock(&proto_maps_lock);
+	list_for_each_entry(m, &proto_maps, link) {
+		if (m->mm == mm)
+			pages++;
+	}
+	spin_unlock(&proto_maps_lock);
+	return pages;
 }
 
 static int seq_show_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -310,6 +332,325 @@ static struct kretprobe proto_numa_kp = {
 	.kp.symbol_name = "show_numa_map",
 };
 static bool proto_numa_registered;
+
+static DEFINE_PER_CPU(bool, proto_procmap_gate);
+static DEFINE_PER_CPU(bool, proto_statm_gate);
+
+struct proto_procmap_data {
+	bool prev;
+};
+
+static int procmap_ioctl_pre(struct kretprobe_instance *ri,
+			     struct pt_regs *regs)
+{
+	struct proto_procmap_data *d = (struct proto_procmap_data *)ri->data;
+	struct file *file = (struct file *)regs->regs[0];
+	unsigned int cmd = (unsigned int)regs->regs[1];
+
+	d->prev = this_cpu_read(proto_procmap_gate);
+	this_cpu_write(proto_procmap_gate,
+		       cmd == PROCMAP_QUERY && proto_file_hides(file));
+	return 0;
+}
+
+static int procmap_ioctl_ret(struct kretprobe_instance *ri,
+			     struct pt_regs *regs)
+{
+	struct proto_procmap_data *d = (struct proto_procmap_data *)ri->data;
+
+	(void)regs;
+	this_cpu_write(proto_procmap_gate, d->prev);
+	return 0;
+}
+
+static void query_vma_hide(struct pt_regs *regs, bool release_vma_lock)
+{
+	unsigned long ret = regs->regs[0];
+	struct vm_area_struct *vma;
+
+	if (!this_cpu_read(proto_procmap_gate))
+		return;
+	if (!ret || IS_ERR_VALUE(ret))
+		return;
+	vma = (struct vm_area_struct *)ret;
+	if (!proto_vma_is_hidden(vma))
+		return;
+	/*
+	 * lock_next_vma returns with the VMA read lock held. The normal
+	 * caller records it in lock_ctx; when we replace the return value,
+	 * we must drop that lock ourselves.
+	 */
+	if (release_vma_lock)
+		vma_end_read(vma);
+	regs->regs[0] = (unsigned long)ERR_PTR(-ENOENT);
+}
+
+static int query_vma_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	(void)ri;
+	query_vma_hide(regs, false);
+	return 0;
+}
+
+static int query_vma_locked_ret(struct kretprobe_instance *ri,
+				struct pt_regs *regs)
+{
+	(void)ri;
+	query_vma_hide(regs, true);
+	return 0;
+}
+
+static struct kretprobe proto_procmap_kp = {
+	.entry_handler = procmap_ioctl_pre,
+	.handler = procmap_ioctl_ret,
+	.data_size = sizeof(struct proto_procmap_data),
+	.maxactive = PROTO_MAXACTIVE,
+	.kp.symbol_name = "procfs_procmap_ioctl",
+};
+
+static struct kretprobe proto_query_kp = {
+	.handler = query_vma_ret,
+	.maxactive = PROTO_MAXACTIVE,
+	.kp.symbol_name = "query_matching_vma",
+};
+
+static struct kretprobe proto_query_fallback_kp = {
+	.handler = query_vma_locked_ret,
+	.maxactive = PROTO_MAXACTIVE,
+	.kp.symbol_name = "lock_next_vma",
+};
+
+struct proto_statm_gate_data {
+	bool prev;
+};
+
+static int statm_gate_pre(struct kretprobe_instance *ri,
+			  struct pt_regs *regs)
+{
+	struct proto_statm_gate_data *d =
+		(struct proto_statm_gate_data *)ri->data;
+	struct seq_file *m = (struct seq_file *)regs->regs[0];
+
+	d->prev = this_cpu_read(proto_statm_gate);
+	this_cpu_write(proto_statm_gate, proto_reader_hides(m));
+	return 0;
+}
+
+static int statm_gate_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct proto_statm_gate_data *d =
+		(struct proto_statm_gate_data *)ri->data;
+
+	(void)regs;
+	this_cpu_write(proto_statm_gate, d->prev);
+	return 0;
+}
+
+struct proto_statm_data {
+	unsigned long *data_ptr;
+	unsigned int pages;
+};
+
+static int task_statm_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct proto_statm_data *d = (struct proto_statm_data *)ri->data;
+	struct mm_struct *mm = (struct mm_struct *)regs->regs[0];
+
+	d->data_ptr = (unsigned long *)regs->regs[3];
+	d->pages = 0;
+	if (this_cpu_read(proto_statm_gate))
+		d->pages = proto_hidden_pages(mm);
+	return 0;
+}
+
+static int task_statm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct proto_statm_data *d = (struct proto_statm_data *)ri->data;
+
+	if (d->pages) {
+		unsigned long size = regs->regs[0];
+
+		regs->regs[0] = size > d->pages ? size - d->pages : 0;
+		if (d->data_ptr) {
+			unsigned long data = READ_ONCE(*d->data_ptr);
+
+			WRITE_ONCE(*d->data_ptr,
+				   data > d->pages ? data - d->pages : 0);
+		}
+	}
+	return 0;
+}
+
+static struct kretprobe proto_statm_gate_kp = {
+	.entry_handler = statm_gate_pre,
+	.handler = statm_gate_ret,
+	.data_size = sizeof(struct proto_statm_gate_data),
+	.maxactive = PROTO_MAXACTIVE,
+	.kp.symbol_name = "proc_pid_statm",
+};
+
+static struct kretprobe proto_statm_kp = {
+	.entry_handler = task_statm_pre,
+	.handler = task_statm_ret,
+	.data_size = sizeof(struct proto_statm_data),
+	.maxactive = PROTO_MAXACTIVE,
+	.kp.symbol_name = "task_statm",
+};
+
+static void proto_sub_field(char *buf, size_t start, size_t end,
+			    const char *key, unsigned long sub_kb)
+{
+	size_t klen = strlen(key), i;
+
+	for (i = start; i + klen <= end; i++) {
+		size_t fstart, fend, p, q;
+		unsigned long val = 0;
+		char tmp[24];
+		int len;
+
+		if (memcmp(buf + i, key, klen) != 0)
+			continue;
+		fstart = i + klen;
+		fend = fstart;
+		while (fend < end && buf[fend] == ' ')
+			fend++;
+		p = fend;
+		while (p < end && buf[p] >= '0' && buf[p] <= '9')
+			p++;
+		if (p == fend)
+			return;
+		for (q = fend; q < p; q++)
+			val = val * 10 + (unsigned long)(buf[q] - '0');
+		val = val > sub_kb ? val - sub_kb : 0;
+		len = snprintf(tmp, sizeof(tmp), "%lu", val);
+		if (len > 0 && (size_t)len <= p - fstart) {
+			memset(buf + fstart, ' ', p - fstart);
+			memcpy(buf + p - len, tmp, len);
+		}
+		return;
+	}
+}
+
+struct proto_task_mem_data {
+	struct seq_file *m;
+	size_t start;
+	unsigned int pages;
+};
+
+static int task_mem_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct proto_task_mem_data *d =
+		(struct proto_task_mem_data *)ri->data;
+	struct seq_file *m = (struct seq_file *)regs->regs[0];
+	struct mm_struct *mm = (struct mm_struct *)regs->regs[1];
+
+	d->m = m;
+	d->start = m ? m->count : 0;
+	d->pages = 0;
+	if (m && proto_reader_hides(m))
+		d->pages = proto_hidden_pages(mm);
+	return 0;
+}
+
+static int task_mem_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct proto_task_mem_data *d =
+		(struct proto_task_mem_data *)ri->data;
+	unsigned long sub_kb;
+
+	(void)regs;
+	if (!d->pages || !d->m || !d->m->buf || d->m->count < d->start)
+		return 0;
+	sub_kb = (unsigned long)d->pages << (PAGE_SHIFT - 10);
+	proto_sub_field(d->m->buf, d->start, d->m->count, "VmSize:\t",
+			sub_kb);
+	proto_sub_field(d->m->buf, d->start, d->m->count, "VmData:\t",
+			sub_kb);
+	return 0;
+}
+
+static struct kretprobe proto_task_mem_kp = {
+	.entry_handler = task_mem_pre,
+	.handler = task_mem_ret,
+	.data_size = sizeof(struct proto_task_mem_data),
+	.maxactive = PROTO_MAXACTIVE,
+	.kp.symbol_name = "task_mem",
+};
+
+static bool proto_procmap_registered;
+static bool proto_query_registered;
+static bool proto_query_fallback_registered;
+static bool proto_statm_gate_registered;
+static bool proto_statm_registered;
+static bool proto_task_mem_registered;
+
+static unsigned int proto_probe_missed_total(void)
+{
+	unsigned int total = READ_ONCE(proto_map_kp.nmissed) +
+			     READ_ONCE(proto_smap_kp.nmissed);
+
+	if (proto_numa_registered)
+		total += READ_ONCE(proto_numa_kp.nmissed);
+	if (proto_procmap_registered)
+		total += READ_ONCE(proto_procmap_kp.nmissed);
+	if (proto_query_registered)
+		total += READ_ONCE(proto_query_kp.nmissed);
+	if (proto_query_fallback_registered)
+		total += READ_ONCE(proto_query_fallback_kp.nmissed);
+	if (proto_statm_gate_registered)
+		total += READ_ONCE(proto_statm_gate_kp.nmissed);
+	if (proto_statm_registered)
+		total += READ_ONCE(proto_statm_kp.nmissed);
+	if (proto_task_mem_registered)
+		total += READ_ONCE(proto_task_mem_kp.nmissed);
+	return total;
+}
+
+static int proto_lost_get(char *buffer, const struct kernel_param *kp)
+{
+	(void)kp;
+	return snprintf(buffer, PAGE_SIZE, "%u\n",
+			proto_probe_missed_total());
+}
+
+static const struct kernel_param_ops proto_lost_ops = {
+	.get = proto_lost_get,
+};
+module_param_cb(hide_lost, &proto_lost_ops, NULL, 0444);
+
+static void proto_unregister_probes(void)
+{
+	if (proto_task_mem_registered) {
+		unregister_kretprobe(&proto_task_mem_kp);
+		proto_task_mem_registered = false;
+	}
+	if (proto_statm_registered) {
+		unregister_kretprobe(&proto_statm_kp);
+		proto_statm_registered = false;
+	}
+	if (proto_statm_gate_registered) {
+		unregister_kretprobe(&proto_statm_gate_kp);
+		proto_statm_gate_registered = false;
+	}
+	if (proto_query_registered) {
+		unregister_kretprobe(&proto_query_kp);
+		proto_query_registered = false;
+	}
+	if (proto_query_fallback_registered) {
+		unregister_kretprobe(&proto_query_fallback_kp);
+		proto_query_fallback_registered = false;
+	}
+	if (proto_procmap_registered) {
+		unregister_kretprobe(&proto_procmap_kp);
+		proto_procmap_registered = false;
+	}
+	if (proto_numa_registered) {
+		unregister_kretprobe(&proto_numa_kp);
+		proto_numa_registered = false;
+	}
+	unregister_kretprobe(&proto_smap_kp);
+	unregister_kretprobe(&proto_map_kp);
+}
 
 static unsigned long proto_find_free_addr(struct mm_struct *mm,
 					  unsigned long len)
@@ -674,12 +1015,56 @@ static int __init proto_init(void)
 		proto_numa_registered = true;
 	}
 
+	ret = register_kretprobe(&proto_procmap_kp);
+	if (ret) {
+		pr_warn("tr1inj_proto: procfs_procmap_ioctl unavailable: %d\n",
+			ret);
+	} else {
+		proto_procmap_registered = true;
+		ret = register_kretprobe(&proto_query_kp);
+		if (!ret) {
+			proto_query_registered = true;
+		} else {
+			pr_warn("tr1inj_proto: query_matching_vma unavailable: %d, trying lock_next_vma\n",
+				ret);
+			ret = register_kretprobe(&proto_query_fallback_kp);
+			if (!ret) {
+				proto_query_fallback_registered = true;
+			} else {
+				pr_warn("tr1inj_proto: lock_next_vma unavailable: %d\n",
+					ret);
+				unregister_kretprobe(&proto_procmap_kp);
+				proto_procmap_registered = false;
+			}
+		}
+	}
+
+	ret = register_kretprobe(&proto_statm_gate_kp);
+	if (ret) {
+		pr_warn("tr1inj_proto: proc_pid_statm unavailable: %d\n", ret);
+	} else {
+		proto_statm_gate_registered = true;
+		ret = register_kretprobe(&proto_statm_kp);
+		if (ret) {
+			pr_warn("tr1inj_proto: task_statm unavailable: %d\n",
+				ret);
+			unregister_kretprobe(&proto_statm_gate_kp);
+			proto_statm_gate_registered = false;
+		} else {
+			proto_statm_registered = true;
+		}
+	}
+
+	ret = register_kretprobe(&proto_task_mem_kp);
+	if (ret) {
+		pr_warn("tr1inj_proto: task_mem unavailable: %d\n", ret);
+	} else {
+		proto_task_mem_registered = true;
+	}
+
 	ret = misc_register(&proto_dev);
 	if (ret) {
-		if (proto_numa_registered)
-			unregister_kretprobe(&proto_numa_kp);
-		unregister_kretprobe(&proto_smap_kp);
-		unregister_kretprobe(&proto_map_kp);
+		proto_unregister_probes();
 		return ret;
 	}
 	pr_info("tr1inj_proto: ready\n");
@@ -688,14 +1073,15 @@ static int __init proto_init(void)
 
 static void __exit proto_exit(void)
 {
+	unsigned int missed;
+
 	misc_deregister(&proto_dev);
-	if (proto_numa_registered)
-		unregister_kretprobe(&proto_numa_kp);
-	unregister_kretprobe(&proto_smap_kp);
-	unregister_kretprobe(&proto_map_kp);
+	missed = proto_probe_missed_total();
+	proto_unregister_probes();
 
 	/* Each live map pins the module, so no map may remain here. */
 	wait_event(proto_maps_wq, atomic_read(&proto_live_maps) == 0);
+	pr_info("tr1inj_proto: kretprobe missed=%u\n", missed);
 	pr_info("tr1inj_proto: unloaded\n");
 }
 
