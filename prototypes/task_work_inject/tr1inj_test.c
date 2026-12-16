@@ -209,7 +209,7 @@ static void dump_maps(const char *tag)
 	say("MAPS %s END\n", tag);
 }
 
-static int child_main(int info_fd)
+static int child_main(int info_fd, int hold_mode)
 {
 	struct child_info info;
 	int base_lines, base_rwxp, after_lines, after_rwxp;
@@ -279,6 +279,12 @@ static int child_main(int info_fd)
 		return 4;
 	}
 	dump_maps("CHILD_AFTER");
+	if (hold_mode) {
+		say("CHILD hold alive pid=%d\n", getpid());
+		for (i = 0; i < 3; i++)
+			sleep(1);
+		return 0;
+	}
 	usleep(300000);
 	return (after_lines == base_lines && after_rwxp == 0 &&
 		after_smaps == base_smaps && after_smaps_rwxp == 0) ? 0 : 5;
@@ -345,15 +351,17 @@ static int root_file_check(pid_t pid, unsigned long injected, const char *kind)
 	return found_range;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-	int fd, pfd[2], status;
+	int fd, pfd[2], status, hold_mode = 0;
 	pid_t pid;
 	struct child_info info;
 	struct tr1inj_req req;
 	long r;
 
 	setbuf(stdout, NULL);
+	if (argc > 1 && !strcmp(argv[1], "--hold"))
+		hold_mode = 1;
 	fd = open("/dev/tr1inj", O_RDONLY);
 	if (fd < 0) {
 		printf("FAIL open /dev/tr1inj errno=%d (%s)\n", errno,
@@ -384,7 +392,7 @@ int main(void)
 	if (pid == 0) {
 		close(fd);
 		close(pfd[0]);
-		_exit(child_main(pfd[1]));
+		_exit(child_main(pfd[1], hold_mode));
 	}
 	close(pfd[1]);
 	if (read(pfd[0], &info, sizeof(info)) != sizeof(info)) {
@@ -417,6 +425,10 @@ int main(void)
 		printf("ROOT raw maps visibility check failed\n");
 	if (root_numa_check(pid, (unsigned long)req.addr) < 0)
 		printf("ROOT numa_maps unavailable\n");
+	if (hold_mode) {
+		printf("ROOT hold leaving pid=%d alive for rmmod\n", pid);
+		return 0;
+	}
 	if (waitpid(pid, &status, 0) < 0) {
 		printf("FAIL waitpid errno=%d\n", errno);
 		return 1;
