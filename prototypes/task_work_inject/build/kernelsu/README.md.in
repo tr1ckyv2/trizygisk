@@ -3,7 +3,15 @@
 - Sürüm: @VERSION@
 - Hedef KMI: @KMIS@
 - Gömülü vermagic release: @RELEASES@
+- Çekirdek kaynağı: @KERNEL_SOURCE@
+- Çekirdek commit: @KERNEL_COMMIT@
+- module_layout CRC: @MODULE_LAYOUT@
 - Modül durumu: imzasız `.ko` (stok imza anahtarıyla imzalanmadı).
+
+Bu ZIP'teki `.ko`, yukarıdaki çekirdek kaynağı ve commit için o ağacın kendi
+`Module.symvers` ve KMI sembol listeleriyle derlenmiş ve doğrulanmıştır.
+Farklı bir çekirdeğin `Module.symvers` değerleriyle derlenmiş bir `.ko`
+genellikle `module_layout` veya sembol CRC uyuşmazlığı ile reddedilir.
 
 ## Bu ZIP ne kurar?
 
@@ -45,12 +53,14 @@ SELinux politikası yüklenmeden önce çalışan resmi ve daha güvenli yoldur.
 ## Kurulum
 
 1. Telefonda sürümü kontrol edin: `adb shell uname -r`. Çıktı yukarıdaki
-   vermagic release ile aynı olmalıdır. Farklıysa bu ZIP cihazınıza uymaz;
-   GitHub Actions'taki **Build KernelSU module** workflow'unu `release`
-   girdisiyle (`uname -r` çıktısı) yeniden çalıştırın. Farklı bir OTA
-   sürümünde `gki_tag` ve `gki_build_id` girdilerini de o sürüme karşılık
-   gelen GKI tag'i ve CI build numarasıyla güncelleyin; workflow bu üç
-   değerin birbiriyle uyuşmadığını derlemeden önce reddeder.
+   vermagic release ile birebir aynı olmalıdır. Farklıysa bu ZIP cihazınıza
+   uymaz; modülü hedef çekirdek kaynağına göre yeniden derleyin (GitHub
+   Actions'ta **Build KernelSU module** veya **Build custom-kernel KernelSU
+   module** workflow'unu doğru `release` ve çekirdek kaynağı girdileriyle
+   çalıştırın). Stok akışında farklı bir OTA sürümü için `gki_tag` ve
+   `gki_build_id` girdilerini de o sürüme karşılık gelen GKI tag'i ve CI
+   build numarasıyla güncelleyin; workflow bu değerlerin uyuşmadığını
+   derlemeden önce reddeder.
 2. KernelSU/KazeSU yöneticisinde **Modules → Install** (veya modül kur)
    seçeneğiyle bu ZIP'i kurun.
 3. Cihazı yeniden başlatın. `customize.sh` uyumsuz çekirdekte kurulumu zaten
@@ -93,6 +103,11 @@ olur veya bekler; yeniden başlatma temiz kaldırır.
 
 - Yalnızca `@KMIS@` hedeflenir. Değişmeyen kaynak `PROCMAP_QUERY` gibi 6.12
   API'lerine dayandığı için daha eski DDK KMI'leri bu workflow'da derlenmez.
+- Özel çekirdek derlemesi kirli bir çalışma ağacından gelmişse (`-dirty`),
+  bu ZIP yalnızca belirtilen commit'in temiz kaynağı ve `Module.symvers`
+  değerleriyle derlenmiştir. Cihazdaki kirli değişiklikler yapısal tipleri
+  veya dışa aktarılan sembolleri değiştirdiyse yükleme yine CRC uyuşmazlığıyla
+  reddedilebilir; bu durumda ağacın tam kirli haliyle yeniden derleyin.
 - Release dizesi cihazın `uname -r` çıktısıyla birebir aynı olmalıdır; OTA
   sonrası sürüm değişirse modül yeniden derlenmelidir.
 - Bu ZIP cihazda değil, QEMU ve derleme/doğrulama testleriyle sınanmıştır.

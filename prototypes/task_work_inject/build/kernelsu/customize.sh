@@ -3,9 +3,9 @@
 
 tr1inj_release="$(uname -r 2>/dev/null)"
 case "$tr1inj_release" in
-@KMI_CASES@
+@RELEASE_CASES@
     *)
-        abort "tr1inj_proto: bu ZIP bu cekirdek icin degil (uname -r: $tr1inj_release). Desteklenen: @KMIS@."
+        abort "tr1inj_proto: bu ZIP bu cekirdek icin degil (uname -r: $tr1inj_release). Desteklenen release: @RELEASES@."
         ;;
 esac
 

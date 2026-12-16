@@ -24,6 +24,10 @@ Required:
 Options:
   --author NAME          module.prop author (default: tr1ckyv2).
   --description TEXT     module.prop description.
+  --kernel-source TEXT   Kernel source label shown in README.md
+                         (default: Stok GKI (Android Common Kernel android16-6.12)).
+  --kernel-commit TEXT   Kernel commit shown in README.md (default: -).
+  --module-layout CRC    module_layout CRC shown in README.md (default: -).
   -h, --help             Show this help.
 
 ZIP contents: module.prop, README.md, customize.sh, preinit/preinit.conf,
@@ -40,6 +44,9 @@ VERSION=""
 OUT=""
 AUTHOR="tr1ckyv2"
 DESCRIPTION="Experimental tr1inj kernel-module prototype for stock GKI (not a Zygisk module)."
+KERNEL_SOURCE="Stok GKI (Android Common Kernel android16-6.12)"
+KERNEL_COMMIT="-"
+MODULE_LAYOUT="-"
 KO_KMIS=()
 KO_PATHS=()
 REL_KMIS=()
@@ -65,6 +72,21 @@ while [[ $# -gt 0 ]]; do
         --description)
             [[ $# -ge 2 ]] || die "--description requires a value"
             DESCRIPTION="$2"
+            shift 2
+            ;;
+        --kernel-source)
+            [[ $# -ge 2 ]] || die "--kernel-source requires a value"
+            KERNEL_SOURCE="$2"
+            shift 2
+            ;;
+        --kernel-commit)
+            [[ $# -ge 2 ]] || die "--kernel-commit requires a value"
+            KERNEL_COMMIT="$2"
+            shift 2
+            ;;
+        --module-layout)
+            [[ $# -ge 2 ]] || die "--module-layout requires a value"
+            MODULE_LAYOUT="$2"
             shift 2
             ;;
         --ko)
@@ -103,6 +125,12 @@ done
 [[ ${#KO_KMIS[@]} -gt 0 ]] || die "at least one --ko KMI=PATH is required"
 [[ "$AUTHOR" != *$'\n'* ]] || die "--author must be a single line"
 [[ "$DESCRIPTION" != *$'\n'* ]] || die "--description must be a single line"
+[[ -n "$KERNEL_SOURCE" && "$KERNEL_SOURCE" != *$'\n'* ]] \
+    || die "--kernel-source must be a non-empty single line"
+[[ -n "$KERNEL_COMMIT" && "$KERNEL_COMMIT" != *$'\n'* ]] \
+    || die "--kernel-commit must be a non-empty single line"
+[[ -n "$MODULE_LAYOUT" && "$MODULE_LAYOUT" != *$'\n'* ]] \
+    || die "--module-layout must be a non-empty single line"
 [[ -f "$TEMPLATE_DIR/README.md.in" && -f "$TEMPLATE_DIR/customize.sh" \
     && -f "$TEMPLATE_DIR/preinit.conf" ]] || die "packaging templates missing under $TEMPLATE_DIR"
 
@@ -152,8 +180,7 @@ for ((i = 0; i < ${#KO_KMIS[@]}; i++)); do
     KMIS="$kmis_join"
     rel_join="${RELEASES:+$RELEASES; }$kmi=$rel"
     RELEASES="$rel_join"
-    kver="${kmi#*-}"
-    printf '    %s.*) tr1inj_kmi="%s" ;;\n' "$kver" "$kmi" >> "$CASES"
+    printf "    '%s') tr1inj_kmi='%s' ;;\n" "$rel" "$kmi" >> "$CASES"
     mkdir -p "$STAGE/ko/$kmi"
     cp "$path" "$STAGE/ko/$kmi/tr1inj_proto.ko"
     chmod 0644 "$STAGE/ko/$kmi/tr1inj_proto.ko"
@@ -175,17 +202,23 @@ sed \
     -e "s|@VERSION@|$(escape_sed "$VERSION")|g" \
     -e "s|@KMIS@|$(escape_sed "$KMIS")|g" \
     -e "s|@RELEASES@|$(escape_sed "$RELEASES")|g" \
+    -e "s|@KERNEL_SOURCE@|$(escape_sed "$KERNEL_SOURCE")|g" \
+    -e "s|@KERNEL_COMMIT@|$(escape_sed "$KERNEL_COMMIT")|g" \
+    -e "s|@MODULE_LAYOUT@|$(escape_sed "$MODULE_LAYOUT")|g" \
     "$TEMPLATE_DIR/README.md.in" > "$STAGE/README.md"
 
 awk -v casesfile="$CASES" '
-    $0 == "@KMI_CASES@" {
+    $0 == "@RELEASE_CASES@" {
         while ((getline line < casesfile) > 0) print line
         close(casesfile)
         next
     }
     { print }
 ' "$TEMPLATE_DIR/customize.sh" \
-    | sed -e "s|@KMIS@|$(escape_sed "$KMIS")|g" > "$STAGE/customize.sh"
+    | sed \
+        -e "s|@KMIS@|$(escape_sed "$KMIS")|g" \
+        -e "s|@RELEASES@|$(escape_sed "$RELEASES")|g" \
+        > "$STAGE/customize.sh"
 chmod 0755 "$STAGE/customize.sh"
 
 cp "$TEMPLATE_DIR/preinit.conf" "$STAGE/preinit/preinit.conf"

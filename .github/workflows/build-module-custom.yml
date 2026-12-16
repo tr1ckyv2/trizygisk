@@ -1,0 +1,198 @@
+name: Build custom-kernel KernelSU module
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: GitHub kernel source repository (OWNER/NAME)
+        required: false
+        default: Dodge-CLO/android_kernel_oneplus_sm8750
+        type: string
+      kernel_ref:
+        description: Kernel branch or tag to build
+        required: false
+        default: celerity-6.12
+        type: string
+      kernel_commit:
+        description: Full 40-character commit SHA (empty = resolve kernel_ref head; default adds the fs/namespace.c fix after 49288a0)
+        required: false
+        default: 532e80b86c8845b61c8c35bfc0a915df827d8410
+        type: string
+      kernel_release:
+        description: Kernel release from `uname -r` of the target device (a -dirty release may pair with a later fix commit)
+        required: false
+        default: 6.12.97-android16-7-g49288a0ab172-dirty-4k
+        type: string
+      defconfig:
+        description: arm64 defconfig name in the kernel tree
+        required: false
+        default: gki_defconfig
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verifier:
+    name: Build module verifier
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build tr1inj_module_check
+        run: cargo build --locked --release -p tr1inj-check --bin tr1inj_module_check
+
+      - name: Upload verifier
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj_module_check
+          path: target/release/tr1inj_module_check
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build tr1inj_proto.ko for custom kernel
+    needs: verifier
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      image: ghcr.io/ylarod/ddk-min:android16-6.12-20261202
+    env:
+      CUSTOM_REPO: ${{ inputs.kernel_repo || 'Dodge-CLO/android_kernel_oneplus_sm8750' }}
+      CUSTOM_REF: ${{ inputs.kernel_ref || 'celerity-6.12' }}
+      CUSTOM_COMMIT: ${{ inputs.kernel_commit }}
+      CUSTOM_RELEASE: ${{ inputs.kernel_release || '6.12.97-android16-7-g49288a0ab172-dirty-4k' }}
+      DEFCONFIG: ${{ inputs.defconfig || 'gki_defconfig' }}
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      resolved_commit: ${{ steps.resolve.outputs.resolved_commit }}
+      module_layout: ${{ steps.resolve.outputs.module_layout }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download verifier
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj_module_check
+          path: verifier
+
+      - name: Compute module version
+        id: meta
+        run: |
+          set -euo pipefail
+          chmod +x verifier/tr1inj_module_check
+          short_sha="${GITHUB_SHA::7}"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "Building tr1inj_proto for $CUSTOM_RELEASE from $CUSTOM_REPO (version $short_sha)"
+
+      - name: Prepare custom kernel tree and symvers
+        id: resolve
+        run: |
+          set -euo pipefail
+          src=/tmp/tr1inj-custom/src
+          kdir=/tmp/tr1inj-custom/kdir
+          work=/tmp/tr1inj-custom/work
+          rm -rf /tmp/tr1inj-custom
+          mkdir -p "$src" "$kdir" "$work"
+          args=(
+            --repo "$CUSTOM_REPO"
+            --ref "$CUSTOM_REF"
+            --release "$CUSTOM_RELEASE"
+            --defconfig "$DEFCONFIG"
+            --src "$src"
+            --kdir "$kdir"
+            --work "$work"
+            --jobs "$(nproc)"
+          )
+          if [ -n "${CUSTOM_COMMIT:-}" ]; then
+            args+=(--commit "$CUSTOM_COMMIT")
+          fi
+          bash prototypes/task_work_inject/build/prepare-custom-tree.sh "${args[@]}" \
+            2>&1 | tee /tmp/tr1inj-prepare.log
+          resolved_commit="$(sed -n 's/^CUSTOM_COMMIT=//p' /tmp/tr1inj-prepare.log | tail -n1)"
+          module_layout="$(sed -n 's/^CUSTOM_MODULE_LAYOUT=//p' /tmp/tr1inj-prepare.log | tail -n1)"
+          if [ -z "$resolved_commit" ] || [ -z "$module_layout" ]; then
+            echo "prepare-custom-tree.sh did not report commit/module_layout" >&2
+            exit 1
+          fi
+          {
+            echo "resolved_commit=$resolved_commit"
+            echo "module_layout=$module_layout"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify module against custom symvers
+        run: |
+          set -euo pipefail
+          export TR1INJ_MODULE_CHECK="$PWD/verifier/tr1inj_module_check"
+          export TR1INJ_SKIP_BTF=1
+          bash prototypes/task_work_inject/build/build-module.sh \
+            --kdir /tmp/tr1inj-custom/kdir \
+            --release "$CUSTOM_RELEASE" \
+            --symvers /tmp/tr1inj-custom/kdir/Module.symvers \
+            --kmi /tmp/tr1inj-custom/src/gki/aarch64/symbols \
+            --out dist/ko \
+            --jobs "$(nproc)" 2>&1 | tee /tmp/tr1inj-verify.log
+          {
+            echo "## Custom kernel module verification"
+            echo ""
+            echo "- Source: \`${CUSTOM_REPO}\` @ \`${{ steps.resolve.outputs.resolved_commit }}\` (${CUSTOM_REF})"
+            echo "- Release: \`${CUSTOM_RELEASE}\`"
+            echo "- Tree module_layout CRC: \`${{ steps.resolve.outputs.module_layout }}\`"
+            echo ""
+            echo '```text'
+            cat /tmp/tr1inj-verify.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified module
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj_proto-ko-custom-${{ steps.meta.outputs.short_sha }}
+          path: dist/ko/tr1inj_proto.ko
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package custom-kernel KernelSU ZIP
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      CUSTOM_REPO: ${{ inputs.kernel_repo || 'Dodge-CLO/android_kernel_oneplus_sm8750' }}
+      CUSTOM_REF: ${{ inputs.kernel_ref || 'celerity-6.12' }}
+      CUSTOM_RELEASE: ${{ inputs.kernel_release || '6.12.97-android16-7-g49288a0ab172-dirty-4k' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download verified module
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj_proto-ko-custom-${{ needs.build.outputs.short_sha }}
+          path: dist/ko
+
+      - name: Package KernelSU ZIP
+        run: |
+          set -euo pipefail
+          short_sha="${{ needs.build.outputs.short_sha }}"
+          bash prototypes/task_work_inject/build/package-ksu-zip.sh \
+            --version "$short_sha" \
+            --ko "android16-6.12=dist/ko/tr1inj_proto.ko" \
+            --release "android16-6.12=$CUSTOM_RELEASE" \
+            --kernel-source "${CUSTOM_REPO}@${CUSTOM_REF}" \
+            --kernel-commit "${{ needs.build.outputs.resolved_commit }}" \
+            --module-layout "${{ needs.build.outputs.module_layout }}" \
+            --description "Experimental tr1inj kernel-module prototype for ${CUSTOM_REPO}@${CUSTOM_REF} (not a Zygisk module)." \
+            --out "dist/tr1inj_proto-ksu-custom-${short_sha}.zip"
+
+      - name: Upload KernelSU ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj_proto-ksu-custom-${{ needs.build.outputs.short_sha }}
+          path: dist/tr1inj_proto-ksu-custom-${{ needs.build.outputs.short_sha }}.zip
+          if-no-files-found: error
+          retention-days: 30
