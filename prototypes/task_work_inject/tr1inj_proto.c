@@ -5,9 +5,10 @@
  * No ptrace is used. The module maps one private page into the target mm,
  * queues a task_work callback on the target thread, redirects user PC to a
  * small AArch64 stub, and hides the injected VMA from UID 10000+ readers'
- * /proc/<pid>/maps and /proc/<pid>/smaps views through kretprobes on
- * show_map()/show_smap(). The kprobe handlers do not touch current: they
- * use the seq_file opener's f_cred, so root keeps the raw maps view.
+ * /proc/<pid>/maps, smaps and numa_maps views through kretprobes on
+ * show_map()/show_smap()/show_numa_map(). The kprobe handlers do not touch
+ * current: they use the seq_file opener's f_cred, so root keeps the raw
+ * maps view.
  *
  * This is an experimental QEMU prototype. It resolves internal kernel
  * functions through kprobes and is not KMI-compliant as an unsigned GKI
@@ -285,6 +286,15 @@ static struct kretprobe proto_smap_kp = {
 	.kp.symbol_name = "show_smap",
 };
 
+static struct kretprobe proto_numa_kp = {
+	.entry_handler = seq_show_pre,
+	.handler = seq_show_ret,
+	.data_size = sizeof(struct seq_show_data),
+	.maxactive = PROTO_MAXACTIVE,
+	.kp.symbol_name = "show_numa_map",
+};
+static bool proto_numa_registered;
+
 static unsigned long proto_find_free_addr(struct mm_struct *mm,
 					  unsigned long len)
 {
@@ -557,9 +567,18 @@ static int __init proto_init(void)
 		       ret);
 		return ret;
 	}
+	proto_numa_kp.kp.symbol_name = "show_numa_map";
+	ret = register_kretprobe(&proto_numa_kp);
+	if (ret) {
+		pr_warn("tr1inj_proto: show_numa_map unavailable: %d\n", ret);
+	} else {
+		proto_numa_registered = true;
+	}
 
 	ret = misc_register(&proto_dev);
 	if (ret) {
+		if (proto_numa_registered)
+			unregister_kretprobe(&proto_numa_kp);
 		unregister_kretprobe(&proto_smap_kp);
 		unregister_kretprobe(&proto_map_kp);
 		return ret;
@@ -573,6 +592,8 @@ static void __exit proto_exit(void)
 	struct proto_map *m;
 
 	misc_deregister(&proto_dev);
+	if (proto_numa_registered)
+		unregister_kretprobe(&proto_numa_kp);
 	unregister_kretprobe(&proto_smap_kp);
 	unregister_kretprobe(&proto_map_kp);
 

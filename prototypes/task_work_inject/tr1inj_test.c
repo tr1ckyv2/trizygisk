@@ -108,6 +108,29 @@ static char *read_all(const char *path, int *len_out)
 	return buf;
 }
 
+static int file_line_count(const char *path)
+{
+	int n, lines = 0;
+	char *buf, *p, *end;
+
+	buf = read_all(path, &n);
+	if (!buf || n <= 0) {
+		free(buf);
+		return -1;
+	}
+	p = buf;
+	end = buf + n;
+	while (p < end) {
+		char *nl = memchr(p, '\n', end - p);
+		if (!nl)
+			break;
+		lines++;
+		p = nl + 1;
+	}
+	free(buf);
+	return lines;
+}
+
 static int maps_stats(const char *path, int *lines_out, int *rwxp_out)
 {
 	int n, lines = 0, rwxp = 0;
@@ -191,6 +214,7 @@ static int child_main(int info_fd)
 	struct child_info info;
 	int base_lines, base_rwxp, after_lines, after_rwxp;
 	int base_smaps, base_smaps_rwxp, after_smaps, after_smaps_rwxp;
+	int base_numa, after_numa;
 	int i;
 
 	if (setgid(10000) != 0 || setuid(10000) != 0) {
@@ -211,9 +235,12 @@ static int child_main(int info_fd)
 		say("CHILD baseline maps failed\n");
 		return 2;
 	}
-	say("CHILD baseline uid=%d marker_addr=0x%llx lines=%d rwxp=%d smaps_lines=%d\n",
+	base_numa = file_line_count("/proc/self/numa_maps");
+	if (base_numa < 0)
+		base_numa = 0;
+	say("CHILD baseline uid=%d marker_addr=0x%llx lines=%d rwxp=%d smaps_lines=%d numa_lines=%d\n",
 	    getuid(), (unsigned long long)&marker, base_lines, base_rwxp,
-	    base_smaps);
+	    base_smaps, base_numa);
 
 	info.pid = getpid();
 	info.reserved = 0;
@@ -238,11 +265,15 @@ static int child_main(int info_fd)
 	say("CHILD marker observed value=0x%llx\n",
 	    (unsigned long long)marker);
 	print_tracerpid();
+	after_numa = file_line_count("/proc/self/numa_maps");
+	if (after_numa < 0)
+		after_numa = 0;
 	if (maps_stats("/proc/self/maps", &after_lines, &after_rwxp) == 0 &&
 	    maps_stats("/proc/self/smaps", &after_smaps, &after_smaps_rwxp) == 0) {
-		say("CHILD after uid=%d lines=%d rwxp=%d delta_lines=%d smaps_delta=%d\n",
+		say("CHILD after uid=%d lines=%d rwxp=%d delta_lines=%d smaps_delta=%d numa_delta=%d\n",
 		    getuid(), after_lines, after_rwxp,
-		    after_lines - base_lines, after_smaps - base_smaps);
+		    after_lines - base_lines, after_smaps - base_smaps,
+		    after_numa - base_numa);
 	} else {
 		say("CHILD after maps failed\n");
 		return 4;
@@ -251,6 +282,34 @@ static int child_main(int info_fd)
 	usleep(300000);
 	return (after_lines == base_lines && after_rwxp == 0 &&
 		after_smaps == base_smaps && after_smaps_rwxp == 0) ? 0 : 5;
+}
+
+static int root_numa_check(pid_t pid, unsigned long injected)
+{
+	char path[64];
+	char *buf;
+	int n, found = 0;
+
+	snprintf(path, sizeof(path), "/proc/%d/numa_maps", pid);
+	buf = read_all(path, &n);
+	if (!buf || n <= 0) {
+		free(buf);
+		return -1;
+	}
+	for (char *line = buf; line && *line; ) {
+		char *nl = strchr(line, '\n');
+		unsigned long start = 0;
+
+		if (nl)
+			*nl = 0;
+		if (sscanf(line, "%lx", &start) == 1 && start == injected)
+			found = 1;
+		line = nl ? nl + 1 : NULL;
+	}
+	free(buf);
+	printf("ROOT numa_maps injected=0x%lx raw_present=%d hidden=%d\n",
+	       (unsigned long)injected, found, !found);
+	return found;
 }
 
 static int root_file_check(pid_t pid, unsigned long injected, const char *kind)
@@ -356,6 +415,8 @@ int main(void)
 	if (root_file_check(pid, (unsigned long)req.addr, "maps") != 1 ||
 	    root_file_check(pid, (unsigned long)req.addr, "smaps") != 1)
 		printf("ROOT raw maps visibility check failed\n");
+	if (root_numa_check(pid, (unsigned long)req.addr) < 0)
+		printf("ROOT numa_maps unavailable\n");
 	if (waitpid(pid, &status, 0) < 0) {
 		printf("FAIL waitpid errno=%d\n", errno);
 		return 1;
