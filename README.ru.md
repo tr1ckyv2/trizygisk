@@ -242,3 +242,14 @@ dmesg | grep gki_linker
 # Ожидается: "gki_linker: policy bridge ready (ABI 1)"
 ls -l /dev/gki_linker
 ```
+
+## 7. Лицензия
+
+Этот репозиторий распространяется под лицензией GNU General Public License
+версии 2.0 только (`GPL-2.0-only`). См. [LICENSE](LICENSE).
+
+Исходники Rust и модуля ядра содержат идентификатор SPDX `GPL-2.0-only`.
+Встроенная копия `lkmloader` в
+`prototypes/task_work_inject/build/kernelsu/lkmloader/` является исключением:
+она остаётся под лицензией MIT (см. её `LICENSE`), а ZIP-архив модуля
+KernelSU включает это уведомление как `LICENSE.lkmloader`.

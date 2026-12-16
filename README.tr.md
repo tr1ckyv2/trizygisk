@@ -242,3 +242,14 @@ dmesg | grep gki_linker
 # Beklenen: "gki_linker: policy bridge ready (ABI 1)"
 ls -l /dev/gki_linker
 ```
+
+## 7. Lisans
+
+Bu depo, GNU Genel Kamu Lisansı sürüm 2.0 yalnızca (`GPL-2.0-only`) ile
+lisanslanmıştır. Bkz. [LICENSE](LICENSE).
+
+Rust ve çekirdek kaynakları `GPL-2.0-only` SPDX tanımlayıcısını taşır.
+`prototypes/task_work_inject/build/kernelsu/lkmloader/` altındaki vendored
+`lkmloader` kopyası bunun istisnasıdır: MIT Lisansı altında kalır (bkz. kendi
+`LICENSE` dosyası) ve KernelSU modül ZIP'i bu bildirimi `LICENSE.lkmloader`
+olarak paketler.

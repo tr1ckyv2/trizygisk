@@ -242,3 +242,13 @@ dmesg | grep gki_linker
 # 预期："gki_linker: policy bridge ready (ABI 1)"
 ls -l /dev/gki_linker
 ```
+
+## 7. 许可证
+
+本仓库仅按 GNU 通用公共许可证第 2.0 版（`GPL-2.0-only`）授权。参见
+[LICENSE](LICENSE)。
+
+Rust 与内核源码带有 SPDX 标识符 `GPL-2.0-only`。
+`prototypes/task_work_inject/build/kernelsu/lkmloader/` 下内置的
+`lkmloader` 副本是例外：它仍按 MIT 许可证授权（参见其 `LICENSE`），
+KernelSU 模块 ZIP 会以 `LICENSE.lkmloader` 文件包含该声明。
