@@ -41,5 +41,7 @@ MIT. See `LICENSE`.
 ## Source and credit
 
 Vendored from [Rouyashiki/lkmloader](https://github.com/Rouyashiki/lkmloader).
-The build files, sources, and `LICENSE` are unmodified upstream copies.
-Copyright (c) 2026 Anatdx.
+The build files and `LICENSE` are unmodified upstream copies. `src/loader.cpp`
+has one local addition: it reads the `module_layout` CRC from a stock device
+`.ko` file and writes it into the target module's `__versions` section before
+loading. Copyright (c) 2026 Anatdx.

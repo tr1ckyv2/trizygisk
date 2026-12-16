@@ -762,10 +762,9 @@
       "chmod 0755 \"$BIN\" 2>/dev/null || true\n" +
       "OUT=\"$(\"$BIN\" layout \"$KO\" 2>&1)\"; rc=$?\n" +
       "if [ \"$rc\" != 0 ]; then\n" +
-      "  echo \"$OUT\"\n" +
       "  cp -f \"$BIN\" /data/local/tmp/tr1inj_check 2>/dev/null && chmod 0755 /data/local/tmp/tr1inj_check 2>/dev/null && OUT=\"$(/data/local/tmp/tr1inj_check layout \"$KO\" 2>&1)\"; rc=$?\n" +
-      "  echo \"$OUT\"\n" +
       "fi\n" +
+      "echo \"$OUT\"\n" +
       "echo \"LAYOUT_RC=$rc\"";
     var r = await execCapture(cmd);
     if (/BIN_MISSING/.test(r.out)) {

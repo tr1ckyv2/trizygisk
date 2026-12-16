@@ -12,8 +12,9 @@
 Bu ZIP'teki `.ko`, yukarıdaki çekirdek kaynağı ve commit için o ağacın kendi
 `Module.symvers` ve KMI sembol listeleriyle derlenmiş ve doğrulanmıştır.
 Kurulumda modül KernelSU/KazeSU `preinit` aşamasında `lkmloader` ile yüklenir.
-`lkmloader`, tanımsız sembolleri `/proc/kallsyms` adresleriyle bağlar; böylece
-`module_layout` dahil sembol sürümü/CRC denetimi aşılmış olur. Çekirdek
+`lkmloader`, tanımsız sembolleri `/proc/kallsyms` adresleriyle bağlar ve
+`module_layout` CRC'sini cihazdaki stok bir `.ko` dosyasından alıp modüle
+yazar. Böylece sembol sürüm/CRC denetimi aşılmış olur. Çekirdek
 `ENOEXEC` ile vermagic uyuşmazlığı bildirirse `lkmloader` `.modinfo` içindeki
 vermagic'i düzeltip bir kez daha dener. Bu yalnızca sembol bağlama ve vermagic
 düzeltmesidir; farklı KMI/ABI yapısal uyumsuzluğunu gidermez.
@@ -43,7 +44,8 @@ ile sonraki açılışta yüklenir.
 - `preinit/bin/lkmloader` — `arm64-v8a` için Android NDK ile statik derlenmiş
   `lkmloader` ikilisi. Kaynak: [Rouyashiki/lkmloader](https://github.com/Rouyashiki/lkmloader)
   (vendored kopya: `kernelsu/lkmloader/`), MIT lisansı; Copyright (c) 2026
-  Anatdx. Lisans metni ZIP içindeki `LICENSE.lkmloader` dosyasındadır.
+  Anatdx. `loader.cpp` yerel olarak `module_layout` CRC uyarlaması için
+  değiştirilmiştir. Lisans metni ZIP içindeki `LICENSE.lkmloader` dosyasındadır.
   `preinit` sırasında kabuk ve `/apex` olmadığı için dinamik bağlayıcıya ihtiyaç
   duymaz.
 - `LICENSE.lkmloader` — `lkmloader` için MIT lisansı ve telif bildirimi.
@@ -130,18 +132,22 @@ exec? -t 15000 bin/lkmloader kmod/tr1inj_proto.ko
 - `lkmloader` ne yapar:
   1. `.ko` ELF'sini okur ve gerekli sembol tablosunu doğrular.
   2. `/proc/kallsyms` içindeki adreslerle tanımsız sembolleri `SHN_ABS`
-     adreslerine çevirir. Böylece `module_layout` ve diğer sembol sürüm/CRC
-     denetimleri çekirdek tarafından uygulanmaz (KptrGuard bu sırada
-     `kptr_restrict` değerini geçici olarak değiştirir ve geri yükler).
-  3. Görüntüyü mühürlü bir `memfd` üzerinden `finit_module` ile yükler;
+     adreslerine çevirir. Böylece diğer sembol sürüm/CRC denetimleri çekirdek
+     tarafından uygulanmaz (KptrGuard bu sırada `kptr_restrict` değerini geçici
+     olarak değiştirir ve geri yükler).
+  3. `module_layout` CRC'sini cihazdaki ilk stok `.ko` dosyasının `__versions`
+     bölümünden okur ve modülün `__versions` kaydına yazar; böylece çekirdeğin
+     `module_layout` CRC denetimi geçilir.
+  4. Görüntüyü mühürlü bir `memfd` üzerinden `finit_module` ile yükler;
      `finit_module` kullanılamazsa veya izin vermezse `init_module`e düşer.
-  4. Çekirdek `ENOEXEC` döndürürse `/dev/kmsg` içindeki yeni kayıtlarda kesin
+  5. Çekirdek `ENOEXEC` döndürürse `/dev/kmsg` içindeki yeni kayıtlarda kesin
      vermagic uyuşmazlığını bulur, `.modinfo` vermagic'ini çekirdeğin istediği
      değerle değiştirir ve bir kez daha dener (`loader: retrying with
      kernel-required vermagic: ...`).
-  5. Hataları `stderr`e `loader: ...` biçiminde yazar; preinit runner bunları
+  6. Hataları `stderr`e `loader: ...` biçiminde yazar; preinit runner bunları
      `ksu_preinit[tr1inj_proto]: loader: ...` olarak kmsg'ye aktarır.
-- Başarıda `lkmloader` çıktı vermez. Beklenen `dmesg` satırları:
+- Başarıda `lkmloader` yalnızca `module_layout` CRC uyarlama satırını yazar.
+  Beklenen `dmesg` satırları:
 
   ```text
   ksu_preinit: [tr1inj_proto] start
@@ -150,7 +156,9 @@ exec? -t 15000 bin/lkmloader kmod/tr1inj_proto.ko
   ksu_preinit: [tr1inj_proto] done
   ```
 
-  Vermagic düzeltmesi kullanıldıysa ayrıca
+  CRC uyarlaması yapıldıysa
+  `ksu_preinit[tr1inj_proto]: loader: module_layout CRC set to 0x... from device module`
+  satırı görülür. Vermagic düzeltmesi kullanıldıysa ayrıca
   `ksu_preinit[tr1inj_proto]: loader: retrying with kernel-required vermagic: ...`
   görülür.
 
@@ -218,7 +226,10 @@ olur veya bekler; yeniden başlatma temiz kaldırır.
 
 - Yalnızca `@KMIS@` hedeflenir. Değişmeyen kaynak `PROCMAP_QUERY` gibi 6.12
   API'lerine dayandığı için daha eski DDK KMI'leri bu workflow'da derlenmez.
-- `lkmloader` `module_layout` ve sembol CRC denetimini atlar, ancak modülün
+- `lkmloader` `module_layout` CRC'sini cihazdaki stok `.ko` dosyasından alır ve
+  diğer sembol CRC denetimini atlar; cihazda okunabilir bir stok `.ko` yoksa
+  `no device kernel module found for module_layout CRC` yazar ve CRC
+  uyuşmazlığı yüklemeyi engeller. Ancak modülün
   kullandığı tüm çekirdek sembollerinin çalışan çekirdekte bulunması ve
   yapısal ABI'nin uyumlu olması gerekir. Farklı KMI veya yapısal olarak
   değişmiş bir çekirdekte sembol adları bulunsa bile yükleme başarısız olabilir

@@ -3,6 +3,7 @@
 #include "loader.hpp"
 #include "vermagic.hpp"
 
+#include <dirent.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <linux/memfd.h>
@@ -569,6 +570,185 @@ bool patch_vermagic_after_enoexec(std::vector<std::uint8_t>& image,
     return true;
 }
 
+constexpr std::size_t kModuleVersionNameSize = 56;
+constexpr std::string_view kModuleLayoutName = "module_layout";
+
+template <typename Ehdr, typename Shdr>
+bool find_versions_section(const std::uint8_t* data, std::size_t total,
+                           std::size_t& offset, std::size_t& size) {
+    if (total < sizeof(Ehdr))
+        return false;
+    Ehdr header{};
+    std::memcpy(&header, data, sizeof(header));
+    if (header.e_shoff == 0 || header.e_shnum == 0 ||
+        header.e_shentsize != sizeof(Shdr) ||
+        header.e_shstrndx >= header.e_shnum)
+        return false;
+    std::size_t section_offset = 0;
+    std::size_t section_size = 0;
+    if (!to_size(header.e_shoff, section_offset) ||
+        !checked_multiply(header.e_shnum, sizeof(Shdr), section_size) ||
+        !range_is_valid(section_offset, section_size, total))
+        return false;
+    Shdr strings_header{};
+    std::memcpy(&strings_header,
+                data + section_offset +
+                    static_cast<std::size_t>(header.e_shstrndx) * sizeof(Shdr),
+                sizeof(strings_header));
+    std::size_t strings_offset = 0;
+    std::size_t strings_size = 0;
+    if (!to_size(strings_header.sh_offset, strings_offset) ||
+        !to_size(strings_header.sh_size, strings_size) ||
+        !range_is_valid(strings_offset, strings_size, total))
+        return false;
+    for (std::size_t index = 0; index < header.e_shnum; ++index) {
+        Shdr section{};
+        std::memcpy(&section,
+                    data + section_offset + index * sizeof(Shdr),
+                    sizeof(section));
+        const std::size_t name_offset = static_cast<std::size_t>(section.sh_name);
+        if (name_offset >= strings_size)
+            continue;
+        const char* name =
+            reinterpret_cast<const char*>(data + strings_offset + name_offset);
+        if (std::memchr(name, '\0', strings_size - name_offset) == nullptr)
+            continue;
+        if (std::string_view(name) != "__versions")
+            continue;
+        if (!to_size(section.sh_offset, offset) ||
+            !to_size(section.sh_size, size) ||
+            !range_is_valid(offset, size, total))
+            return false;
+        return true;
+    }
+    return false;
+}
+
+template <typename Ehdr, typename Shdr, typename Crc>
+bool find_module_layout_version(const std::uint8_t* data, std::size_t total,
+                                std::size_t& entry_offset, Crc& crc) {
+    std::size_t versions_offset = 0;
+    std::size_t versions_size = 0;
+    if (!find_versions_section<Ehdr, Shdr>(data, total, versions_offset,
+                                           versions_size))
+        return false;
+    constexpr std::size_t kEntrySize = sizeof(Crc) + kModuleVersionNameSize;
+    if (versions_size % kEntrySize != 0)
+        return false;
+    for (std::size_t offset = versions_offset;
+         offset < versions_offset + versions_size; offset += kEntrySize) {
+        const char* name =
+            reinterpret_cast<const char*>(data + offset + sizeof(Crc));
+        if (std::memchr(name, '\0', kModuleVersionNameSize) == nullptr)
+            continue;
+        if (std::string_view(name) != kModuleLayoutName)
+            continue;
+        std::memcpy(&crc, data + offset, sizeof(crc));
+        entry_offset = offset;
+        return true;
+    }
+    return false;
+}
+
+bool read_file_silent(const char* path, std::vector<std::uint8_t>& image) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    struct stat status{};
+    if (fstat(fd, &status) != 0 || status.st_size <= 0 ||
+        static_cast<std::uint64_t>(status.st_size) > kMaximumModuleSize) {
+        close(fd);
+        return false;
+    }
+    image.resize(static_cast<std::size_t>(status.st_size));
+    std::size_t filled = 0;
+    while (filled < image.size()) {
+        const ssize_t count =
+            read(fd, image.data() + filled, image.size() - filled);
+        if (count > 0) {
+            filled += static_cast<std::size_t>(count);
+            continue;
+        }
+        if (count < 0 && errno == EINTR)
+            continue;
+        close(fd);
+        return false;
+    }
+    close(fd);
+    return true;
+}
+
+bool read_reference_module_layout_crc(const char* path,
+                                      std::uint32_t& result) {
+    std::vector<std::uint8_t> image;
+    if (!read_file_silent(path, image) || image.size() < EI_NIDENT ||
+        std::memcmp(image.data(), ELFMAG, SELFMAG) != 0)
+        return false;
+    std::size_t offset = 0;
+    if (image[EI_CLASS] == ELFCLASS64) {
+        std::uint64_t crc = 0;
+        if (!find_module_layout_version<Elf64_Ehdr, Elf64_Shdr, std::uint64_t>(
+                image.data(), image.size(), offset, crc))
+            return false;
+        result = static_cast<std::uint32_t>(crc);
+        return true;
+    }
+    if (image[EI_CLASS] == ELFCLASS32) {
+        std::uint32_t crc = 0;
+        if (!find_module_layout_version<Elf32_Ehdr, Elf32_Shdr, std::uint32_t>(
+                image.data(), image.size(), offset, crc))
+            return false;
+        result = crc;
+        return true;
+    }
+    return false;
+}
+
+bool find_device_module_layout_crc(std::uint32_t& result) {
+    static const char* const kDirectories[] = {
+        "/vendor/lib/modules", "/vendor_dlkm/lib/modules",
+        "/system/lib/modules", "/odm/lib/modules",
+        "/vendor/lib/modules/6.12",
+    };
+    for (const char* directory : kDirectories) {
+        DIR* handle = opendir(directory);
+        if (handle == nullptr)
+            continue;
+        struct dirent* entry;
+        while ((entry = readdir(handle)) != nullptr) {
+            if (entry->d_name[0] == '.')
+                continue;
+            std::string candidate(directory);
+            candidate.push_back('/');
+            candidate += entry->d_name;
+            const std::size_t length = candidate.size();
+            if (length < 3 || candidate.compare(length - 3, 3, ".ko") != 0)
+                continue;
+            struct stat status{};
+            if (stat(candidate.c_str(), &status) != 0 ||
+                !S_ISREG(status.st_mode))
+                continue;
+            if (read_reference_module_layout_crc(candidate.c_str(), result)) {
+                closedir(handle);
+                return true;
+            }
+        }
+        closedir(handle);
+    }
+    return false;
+}
+
+template <typename Ehdr, typename Shdr, typename Crc>
+bool patch_module_layout_crc(std::vector<std::uint8_t>& image, Crc crc) {
+    std::size_t entry_offset = 0;
+    Crc existing = 0;
+    if (!find_module_layout_version<Ehdr, Shdr, Crc>(
+            image.data(), image.size(), entry_offset, existing))
+        return false;
+    std::memcpy(image.data() + entry_offset, &crc, sizeof(crc));
+    return true;
+}
+
 } // namespace
 
 bool load_module(const char* path, const std::string& parameters) {
@@ -593,6 +773,31 @@ bool load_module(const char* path, const std::string& parameters) {
                      image[EI_CLASS]);
     if (!patched)
         return false;
+
+    std::uint32_t device_layout_crc = 0;
+    if (find_device_module_layout_crc(device_layout_crc)) {
+        bool layout_patched = false;
+        if (image[EI_CLASS] == ELFCLASS64)
+            layout_patched = patch_module_layout_crc<
+                Elf64_Ehdr, Elf64_Shdr, std::uint64_t>(
+                image, static_cast<std::uint64_t>(device_layout_crc));
+        else if (image[EI_CLASS] == ELFCLASS32)
+            layout_patched = patch_module_layout_crc<
+                Elf32_Ehdr, Elf32_Shdr, std::uint32_t>(image,
+                                                       device_layout_crc);
+        if (layout_patched)
+            std::fprintf(
+                stderr,
+                "loader: module_layout CRC set to 0x%08x from device module\n",
+                device_layout_crc);
+        else
+            std::fprintf(stderr,
+                         "loader: cannot patch module_layout CRC in module\n");
+    } else {
+        std::fprintf(stderr,
+                     "loader: no device kernel module found for module_layout "
+                     "CRC\n");
+    }
 
     const KmsgReader kmsg_reader;
     bool vermagic_retried = false;
