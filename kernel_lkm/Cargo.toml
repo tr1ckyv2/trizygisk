@@ -1,0 +1,18 @@
+[package]
+name = "kernel_lkm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Kernel policy and coordination module for trizygisk"
+license = "GPL-2.0-only"
+publish = false
+
+[lib]
+name = "kernel_lkm"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+# Kbuild compiles this crate inside the kernel tree with the kernel's own
+# Rust compiler and `kernel` crate. It is intentionally not part of the
+# host Cargo workspace.
+[workspace]

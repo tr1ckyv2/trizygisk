@@ -1,0 +1,12 @@
+[package]
+name = "external_linker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Userspace broker for the trizygisk kernel module"
+license = "GPL-2.0-only"
+
+[lib]
+name = "external_linker"
+path = "src/lib.rs"
+crate-type = ["rlib"]

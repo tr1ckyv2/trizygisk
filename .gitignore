@@ -1,0 +1,22 @@
+# Cargo build output
+/target/
+
+# Kernel module build output
+kernel_lkm/*.o
+kernel_lkm/*.ko
+kernel_lkm/*.mod
+kernel_lkm/*.mod.c
+kernel_lkm/.*.o
+kernel_lkm/.*.cmd
+kernel_lkm/Module.symvers
+kernel_lkm/modules.order
+kernel_lkm/src/*.o
+kernel_lkm/src/*.bc
+kernel_lkm/src/.*.cmd
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local build logs
+*.log

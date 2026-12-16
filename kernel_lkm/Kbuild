@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Composite module: Kbuild compiles src/lib.rs with its Rust rules and links
+# the resulting object into the loadable kernel_lkm.ko.
+obj-m := kernel_lkm.o
+kernel_lkm-y := src/lib.o
+
+KERNEL_VERSION_OK := $(shell [ "$(VERSION)" -gt 6 ] || { [ "$(VERSION)" -eq 6 ] && [ "$(PATCHLEVEL)" -ge 12 ]; } && echo y)
+
+ifeq ($(CONFIG_RUST),y)
+else
+$(error CONFIG_RUST=y is required in KDIR; build the module against a Rust-enabled android16-6.12 tree)
+endif
+
+ifeq ($(KERNEL_VERSION_OK),y)
+else
+$(error This module uses the Linux 6.12 Rust miscdevice/ioctl API; KDIR reports $(VERSION).$(PATCHLEVEL))
+endif
