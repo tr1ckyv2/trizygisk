@@ -79,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x verifier/tr1inj_module_check
-          short_sha="$(git rev-parse --short=7 HEAD)"
+          short_sha="${GITHUB_SHA::7}"
           echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
           echo "Building tr1inj_proto for $RELEASE (version $short_sha)"
 
