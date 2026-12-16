@@ -211,7 +211,7 @@ static void dump_maps(const char *tag)
 }
 
 static int child_main(int info_fd, int hold_mode, int unmap_mode,
-		      int cmd_fd, int ack_fd)
+		      int exec_mode, int cmd_fd, int ack_fd)
 {
 	struct child_info info;
 	int base_lines, base_rwxp, after_lines, after_rwxp;
@@ -281,6 +281,14 @@ static int child_main(int info_fd, int hold_mode, int unmap_mode,
 		return 4;
 	}
 	dump_maps("CHILD_AFTER");
+	if (exec_mode) {
+		char *av[] = { "tr1inj_test", "--exec-child", NULL };
+
+		say("CHILD execing pid=%d\n", getpid());
+		execv("/tr1inj_test", av);
+		say("CHILD exec failed errno=%d\n", errno);
+		return 8;
+	}
 	if (unmap_mode) {
 		uint64_t addr = 0;
 		int rc, e;
@@ -377,17 +385,27 @@ static int root_file_check(pid_t pid, unsigned long injected, const char *kind)
 
 int main(int argc, char **argv)
 {
-	int fd, pfd[2], cmd[2], ack[2], status, hold_mode = 0, unmap_mode = 0;
+	int fd, pfd[2], cmd[2], ack[2], status;
+	int hold_mode = 0, unmap_mode = 0, failtw_mode = 0, exec_mode = 0;
 	pid_t pid;
 	struct child_info info;
 	struct tr1inj_req req;
 	long r;
 
 	setbuf(stdout, NULL);
+	if (argc > 1 && !strcmp(argv[1], "--exec-child")) {
+		printf("CHILD exec-child uid=%d alive pid=%d\n", getuid(), getpid());
+		sleep(4);
+		return 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "--hold"))
 		hold_mode = 1;
+	if (argc > 1 && !strcmp(argv[1], "--exec"))
+		exec_mode = 1;
 	if (argc > 1 && !strcmp(argv[1], "--unmap"))
 		unmap_mode = 1;
+	if (argc > 1 && !strcmp(argv[1], "--failtw"))
+		failtw_mode = 1;
 	fd = open("/dev/tr1inj", O_RDONLY);
 	if (fd < 0) {
 		printf("FAIL open /dev/tr1inj errno=%d (%s)\n", errno,
@@ -420,7 +438,8 @@ int main(int argc, char **argv)
 		close(pfd[0]);
 		close(cmd[1]);
 		close(ack[0]);
-		_exit(child_main(pfd[1], hold_mode, unmap_mode, cmd[0], ack[1]));
+		_exit(child_main(pfd[1], hold_mode, unmap_mode, exec_mode,
+				 cmd[0], ack[1]));
 	}
 	close(pfd[1]);
 	close(cmd[0]);
@@ -435,6 +454,26 @@ int main(int argc, char **argv)
 	printf("ROOT child pid=%u marker_addr=0x%llx\n", info.pid,
 	       (unsigned long long)info.marker_addr);
 
+	if (failtw_mode) {
+		int pfdw = open("/sys/module/tr1inj_proto/parameters/force_tw_fail",
+				O_WRONLY);
+
+		if (pfdw < 0) {
+			printf("FAIL force_tw_fail open errno=%d\n", errno);
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		if (write(pfdw, "1", 1) != 1) {
+			printf("FAIL force_tw_fail write errno=%d\n", errno);
+			close(pfdw);
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		close(pfdw);
+	}
+
 	memset(&req, 0, sizeof(req));
 	req.pid = info.pid;
 	req.marker_addr = info.marker_addr;
@@ -443,18 +482,60 @@ int main(int argc, char **argv)
 	r = ioctl(fd, PROTO_IOC_INJECT, &req);
 	printf("ROOT ioctl r=%ld errno=%d injected=0x%llx\n", r, errno,
 	       (unsigned long long)req.addr);
-	close(fd);
+	if (failtw_mode) {
+		char mpath[64];
+		int lines = -1, rwxp = -1;
+
+		close(fd);
+		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
+		maps_stats(mpath, &lines, &rwxp);
+		printf("ROOT failtw r=%ld errno=%d rejected=%d maps_rwxp=%d\n",
+		       r, errno, r != 0 && errno == ESRCH, rwxp);
+		if (r == 0 || errno != ESRCH || rwxp != 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+		printf("ROOT failtw leaving pid=%d alive for rmmod\n", pid);
+		return 0;
+	}
 	if (r != 0) {
+		close(fd);
 		kill(pid, SIGKILL);
 		waitpid(pid, NULL, 0);
 		return 1;
 	}
+	{
+		struct tr1inj_req req2;
+		long r2;
+
+		memset(&req2, 0, sizeof(req2));
+		req2.pid = info.pid;
+		req2.marker_addr = info.marker_addr;
+		req2.magic = MAGIC;
+		errno = 0;
+		r2 = ioctl(fd, PROTO_IOC_INJECT, &req2);
+		printf("ROOT duplicate r=%ld errno=%d rejected=%d\n", r2, errno,
+		       r2 != 0 && errno == EBUSY);
+		if (r2 == 0 || errno != EBUSY) {
+			close(fd);
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			return 1;
+		}
+	}
+	close(fd);
 	usleep(100000);
 	if (root_file_check(pid, (unsigned long)req.addr, "maps") != 1 ||
 	    root_file_check(pid, (unsigned long)req.addr, "smaps") != 1)
 		printf("ROOT raw maps visibility check failed\n");
 	if (root_numa_check(pid, (unsigned long)req.addr) < 0)
 		printf("ROOT numa_maps unavailable\n");
+	if (exec_mode) {
+		usleep(500000);
+		printf("ROOT exec leaving pid=%d alive for rmmod\n", pid);
+		return 0;
+	}
 	if (unmap_mode) {
 		uint64_t addr = (uint64_t)req.addr;
 		int rc = -1;
