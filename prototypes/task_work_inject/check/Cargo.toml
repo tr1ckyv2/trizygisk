@@ -8,6 +8,7 @@ license = "GPL-2.0-only"
 [lib]
 name = "tr1inj_check"
 path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "tr1inj_check"

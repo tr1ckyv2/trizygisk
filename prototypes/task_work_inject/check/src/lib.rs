@@ -7,6 +7,7 @@
 
 use std::fs;
 
+pub mod procfs;
 pub mod runner;
 
 pub const TEST_PARAMS: [&str; 4] = [
