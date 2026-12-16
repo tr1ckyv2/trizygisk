@@ -12,7 +12,7 @@ pub const CMD_ADDR_LEN: usize = 8;
 pub const CMD_RELEASE_LEN: usize = 1;
 pub const ACK_LEN: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChildInfo {
     pub pid: u32,
     pub reserved: u32,
@@ -146,6 +146,10 @@ pub fn read_child_info<R: Read>(reader: &mut R) -> Result<ChildInfo, ProtocolErr
     ChildInfo::decode(&bytes)
 }
 
+pub fn write_child_info<W: Write>(writer: &mut W, info: ChildInfo) -> std::io::Result<()> {
+    writer.write_all(&info.encode())
+}
+
 pub fn write_cmd_addr<W: Write>(writer: &mut W, addr: u64) -> std::io::Result<()> {
     writer.write_all(&encode_addr(addr))
 }
@@ -177,6 +181,20 @@ pub fn read_ack<R: Read>(reader: &mut R) -> Result<i32, ProtocolError> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn child_info_exact_wire_bytes_and_roundtrip() {
@@ -340,19 +358,22 @@ mod tests {
     }
 
     #[test]
+    fn write_child_info_matches_encode_and_propagates_errors() {
+        let info = ChildInfo {
+            pid: 0x1122_3344,
+            reserved: 0,
+            marker_addr: 0x0102_0304_0506_0708,
+        };
+        let mut bytes = Vec::new();
+        write_child_info(&mut bytes, info).unwrap();
+        assert_eq!(bytes, info.encode());
+        assert_eq!(bytes.len(), CHILD_INFO_LEN);
+        assert!(write_child_info(&mut FailingWriter, info).is_err());
+    }
+
+    #[test]
     fn write_errors_propagate() {
-        struct FailingWriter;
-        impl Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "closed",
-                ))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        assert!(write_child_info(&mut FailingWriter, ChildInfo::default()).is_err());
         assert!(write_cmd_addr(&mut FailingWriter, 1).is_err());
         assert!(write_cmd_release(&mut FailingWriter).is_err());
         assert!(write_ack(&mut FailingWriter, 0).is_err());

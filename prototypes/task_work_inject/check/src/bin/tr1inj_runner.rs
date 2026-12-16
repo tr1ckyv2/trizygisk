@@ -5,8 +5,8 @@
 use std::env;
 use std::process::ExitCode;
 
+use tr1inj_check::child::exec_child;
 use tr1inj_check::runner::{run_debug, run_prod_smoke, run_suite};
-use tr1inj_check::scenario::exec_child;
 
 fn main() -> ExitCode {
     let mode = env::args().nth(1).unwrap_or_else(|| "suite".to_string());

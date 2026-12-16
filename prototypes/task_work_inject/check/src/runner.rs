@@ -7,6 +7,7 @@
 //! orchestration, and result reporting. The C side keeps only the target
 //! child body and scenario ioctl wrappers.
 
+use crate::ioctl;
 use crate::scenario::{self, ScenarioKind};
 use crate::{TEST_PARAMS, check_module};
 use std::ffi::{CStr, c_char, c_int};
@@ -212,7 +213,7 @@ fn open_device() -> Result<File, i32> {
 fn low_uid_probe(file: &File) -> i32 {
     let marker = &PROBE_MARKER as *const u64 as u64;
     let (r, err, _) =
-        scenario::ioctl_inject(file.as_raw_fd(), std::process::id(), marker, INJECT_MAGIC);
+        ioctl::ioctl_inject(file.as_raw_fd(), std::process::id(), marker, INJECT_MAGIC);
     let rejected = r != 0 && err == EPERM;
     println!(
         "ROOT low_uid_target r={} errno={} rejected={}",

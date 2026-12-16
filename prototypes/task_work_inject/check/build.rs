@@ -16,11 +16,9 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let project_dir = manifest_dir.parent().unwrap();
     let source = project_dir.join("tr1inj_test.c");
-    let proc_header = project_dir.join("tr1inj_proc.h");
     let scenario_header = project_dir.join("tr1inj_scenario.h");
 
     println!("cargo:rerun-if-changed={}", source.display());
-    println!("cargo:rerun-if-changed={}", proc_header.display());
     println!("cargo:rerun-if-changed={}", scenario_header.display());
     println!("cargo:rerun-if-env-changed=TR1INJ_SCENARIO_CC");
     println!("cargo:rerun-if-env-changed=TR1INJ_SCENARIO_AR");

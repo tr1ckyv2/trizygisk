@@ -2,6 +2,8 @@
 
 //! Scenario orchestration and timing policy for the tr1inj test runner.
 
+use crate::child::{self, ChildArgs};
+use crate::ioctl::{ioctl_inject, ioctl_procmap_query};
 use crate::procfs::{
     self, RollupVals, StatVals, compare_rollup_root, map_files_check_dir, map_files_ok,
     num_maps_root_ok, pagemap_root_visible, procmap_query_root_ok, procpaths_root_ok,
@@ -13,7 +15,8 @@ use crate::protocol::{
     write_cmd_release,
 };
 use crate::runner::{INJECT_MAGIC, read_lost};
-use std::ffi::{c_int, c_long};
+use crate::sys;
+use std::ffi::c_int;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{FromRawFd, RawFd};
@@ -22,54 +25,8 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-const SIGKILL: c_int = 9;
 const ESRCH: i32 = 3;
 const EBUSY: i32 = 16;
-
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ChildArgs {
-    info_fd: c_int,
-    cmd_fd: c_int,
-    ack_fd: c_int,
-    hold_mode: c_int,
-    unmap_mode: c_int,
-    exec_mode: c_int,
-    procpaths_mode: c_int,
-    procpaths2_mode: c_int,
-}
-
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ProcmapResult {
-    r: c_long,
-    err: c_int,
-    open_err: c_int,
-    start: u64,
-    end: u64,
-    flags: u64,
-}
-
-unsafe extern "C" {
-    fn tr1inj_child_main(args: *const ChildArgs) -> c_int;
-    fn tr1inj_exec_child();
-    fn tr1inj_ioctl_inject(
-        fd: c_int,
-        pid: u32,
-        marker_addr: u64,
-        magic: u64,
-        addr_out: *mut u64,
-        err_out: *mut c_int,
-    ) -> c_long;
-    fn tr1inj_ioctl_procmap_query(pid: c_int, addr: u64, out: *mut ProcmapResult) -> c_int;
-    fn pipe(fds: *mut c_int) -> c_int;
-    fn fork() -> c_int;
-    fn close(fd: c_int) -> c_int;
-    fn _exit(status: c_int) -> !;
-    fn kill(pid: c_int, sig: c_int) -> c_int;
-    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
-    fn __errno_location() -> *mut c_int;
-}
 
 macro_rules! rootln {
     ($($arg:tt)*) => {{
@@ -204,20 +161,16 @@ pub fn decode_wait_status(status: i32) -> (bool, i32) {
 }
 
 fn errno() -> i32 {
-    unsafe { *__errno_location() }
+    sys::errno()
 }
 
 fn close_fd(fd: c_int) {
-    if fd >= 0 {
-        unsafe {
-            close(fd);
-        }
-    }
+    sys::close_fd(fd);
 }
 
 fn make_pipe() -> Result<[c_int; 2], i32> {
     let mut fds = [-1, -1];
-    if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+    if unsafe { sys::pipe(fds.as_mut_ptr()) } == 0 {
         Ok(fds)
     } else {
         Err(errno())
@@ -278,29 +231,16 @@ impl Child {
 
     fn wait_status(&self) -> Result<i32, i32> {
         let mut status = 0;
-        let rc = unsafe { waitpid(self.pid, &mut status, 0) };
+        let rc = unsafe { sys::waitpid(self.pid, &mut status, 0) };
         if rc < 0 { Err(errno()) } else { Ok(status) }
     }
 
     fn cleanup(&self) {
         unsafe {
-            kill(self.pid, SIGKILL);
+            sys::kill(self.pid, sys::SIGKILL);
             let mut status = 0;
-            waitpid(self.pid, &mut status, 0);
+            sys::waitpid(self.pid, &mut status, 0);
         }
-    }
-}
-
-pub(crate) fn ioctl_inject(fd: RawFd, pid: u32, marker_addr: u64, magic: u64) -> (i64, i32, u64) {
-    let mut addr = 0u64;
-    let mut err = 0i32;
-    let r = unsafe { tr1inj_ioctl_inject(fd, pid, marker_addr, magic, &mut addr, &mut err) };
-    (r, err, addr)
-}
-
-pub fn exec_child() {
-    unsafe {
-        tr1inj_exec_child();
     }
 }
 
@@ -330,7 +270,7 @@ fn spawn_child(device_fd: RawFd, modes: ChildModes) -> Result<Child, i32> {
         }
     };
     let _ = io::stdout().flush();
-    let pid = unsafe { fork() };
+    let pid = unsafe { sys::fork() };
     if pid < 0 {
         let code = errno();
         close_pair(info);
@@ -341,10 +281,10 @@ fn spawn_child(device_fd: RawFd, modes: ChildModes) -> Result<Child, i32> {
     }
     if pid == 0 {
         unsafe {
-            close(device_fd);
-            close(info[0]);
-            close(cmd[1]);
-            close(ack[0]);
+            sys::close(device_fd);
+            sys::close(info[0]);
+            sys::close(cmd[1]);
+            sys::close(ack[0]);
             let args = ChildArgs {
                 info_fd: info[1],
                 cmd_fd: cmd[0],
@@ -355,8 +295,8 @@ fn spawn_child(device_fd: RawFd, modes: ChildModes) -> Result<Child, i32> {
                 procpaths_mode: i32::from(modes.procpaths),
                 procpaths2_mode: i32::from(modes.procpaths2),
             };
-            let rc = tr1inj_child_main(&args);
-            _exit(rc);
+            let rc = child::run_child(args);
+            sys::_exit(rc);
         }
     }
     close_fd(info[1]);
@@ -676,11 +616,13 @@ pub fn orchestrate(device_fd: RawFd, kind: ScenarioKind) -> i32 {
             avmsize = vmsize;
             avmdata = vmdata;
         }
-        let mut q = ProcmapResult::default();
-        if unsafe { tr1inj_ioctl_procmap_query(pid, addr, &mut q) } != 0 {
-            rootln!("FAIL root procmap_query open errno={}", q.open_err);
-            return fail_cleanup(&mut child);
-        }
+        let q = match ioctl_procmap_query(pid, addr) {
+            Ok(result) => result,
+            Err(open_err) => {
+                rootln!("FAIL root procmap_query open errno={open_err}");
+                return fail_cleanup(&mut child);
+            }
+        };
         let qok = procmap_query_root_ok(q.r, q.start, q.end, q.flags, addr);
         let child_rc = match child.read_ack() {
             Ok(ack) => ack,
@@ -910,16 +852,5 @@ mod tests {
         assert_eq!(decode_wait_status(0x0100), (true, 1));
         assert_eq!(decode_wait_status(9), (false, -1));
         assert_eq!(decode_wait_status(0x008b), (false, -1));
-    }
-
-    #[test]
-    fn c_abi_layouts_match_c_headers() {
-        use std::mem::{offset_of, size_of};
-        assert_eq!(size_of::<ChildArgs>(), 32);
-        assert_eq!(offset_of!(ChildArgs, info_fd), 0);
-        assert_eq!(offset_of!(ChildArgs, procpaths2_mode), 28);
-        assert_eq!(size_of::<ProcmapResult>(), 40);
-        assert_eq!(offset_of!(ProcmapResult, start), 16);
-        assert_eq!(offset_of!(ProcmapResult, flags), 32);
     }
 }

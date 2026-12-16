@@ -7,10 +7,13 @@
 
 use std::fs;
 
+pub mod child;
+pub mod ioctl;
 pub mod procfs;
 pub mod protocol;
 pub mod runner;
 pub mod scenario;
+pub mod sys;
 
 pub const TEST_PARAMS: [&str; 4] = [
     "pre_lock_delay_ms",
