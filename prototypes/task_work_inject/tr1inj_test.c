@@ -1,0 +1,354 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <ucontext.h>
+
+#define PROTO_IOCTL_MAGIC 'T'
+#define MAGIC 0x5452314a4e4a4543ULL
+
+struct tr1inj_req {
+	uint32_t pid;
+	uint32_t reserved;
+	uint64_t marker_addr;
+	uint64_t magic;
+	uint64_t addr;
+};
+
+#define PROTO_IOC_INJECT _IOWR(PROTO_IOCTL_MAGIC, 1, struct tr1inj_req)
+
+struct child_info {
+	uint32_t pid;
+	uint32_t reserved;
+	uint64_t marker_addr;
+};
+
+static volatile uint64_t marker;
+
+static void say(const char *fmt, ...)
+{
+	char buf[512];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n > 0) {
+		if (n > (int)sizeof(buf))
+			n = sizeof(buf);
+		write(1, buf, n);
+	}
+}
+
+static void crash_handler(int sig, siginfo_t *si, void *ctx)
+{
+	ucontext_t *uc = ctx;
+	dprintf(2, "CHILD signal=%d code=%d addr=%p pc=%p sp=%p marker=0x%llx\n",
+		sig, si->si_code, si->si_addr,
+		(void *)(uintptr_t)uc->uc_mcontext.pc,
+		(void *)(uintptr_t)uc->uc_mcontext.sp,
+		(unsigned long long)marker);
+	_exit(99);
+}
+
+static char *read_all(const char *path, int *len_out)
+{
+	size_t cap = 65536, len = 0;
+	char *buf;
+	int fd;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return NULL;
+	buf = malloc(cap + 1);
+	if (!buf) {
+		close(fd);
+		return NULL;
+	}
+	for (;;) {
+		ssize_t n;
+
+		if (len == cap) {
+			size_t ncap = cap * 2;
+			char *nb = realloc(buf, ncap + 1);
+
+			if (!nb) {
+				free(buf);
+				close(fd);
+				return NULL;
+			}
+			buf = nb;
+			cap = ncap;
+		}
+		n = read(fd, buf + len, cap - len);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			free(buf);
+			close(fd);
+			return NULL;
+		}
+		if (n == 0)
+			break;
+		len += (size_t)n;
+	}
+	close(fd);
+	buf[len] = 0;
+	*len_out = (int)len;
+	return buf;
+}
+
+static int maps_stats(const char *path, int *lines_out, int *rwxp_out)
+{
+	int n, lines = 0, rwxp = 0;
+	char *p, *end, *buf;
+
+	buf = read_all(path, &n);
+	if (!buf || n <= 0) {
+		free(buf);
+		return -1;
+	}
+	p = buf;
+	end = buf + n;
+	while (p < end) {
+		char *nl = memchr(p, '\n', end - p);
+		if (!nl)
+			nl = end;
+		if (p[0] && memchr(p, '-', nl - p)) {
+			char *dash = memchr(p, '-', nl - p);
+			lines++;
+			if (nl - dash > 4 && dash[1] == 'r' && dash[2] == 'w' &&
+			    dash[3] == 'x')
+				rwxp++;
+		}
+		p = nl + 1;
+	}
+	free(buf);
+	*lines_out = lines;
+	*rwxp_out = rwxp;
+	return 0;
+}
+
+static void print_tracerpid(void)
+{
+	char buf[4096];
+	int fd, n;
+
+	fd = open("/proc/self/status", O_RDONLY);
+	if (fd < 0) {
+		say("CHILD status open errno=%d\n", errno);
+		return;
+	}
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		say("CHILD status read failed\n");
+		return;
+	}
+	buf[n] = 0;
+	for (char *p = buf; p && *p; ) {
+		char *nl = strchr(p, '\n');
+		if (!strncmp(p, "TracerPid:", 10)) {
+			if (nl)
+				*nl = 0;
+			say("CHILD %s\n", p);
+			return;
+		}
+		p = nl ? nl + 1 : NULL;
+	}
+	say("CHILD TracerPid missing\n");
+}
+
+static void dump_maps(const char *tag)
+{
+	int fd = open("/proc/self/maps", O_RDONLY);
+	char buf[4096];
+	int n;
+
+	say("MAPS %s BEGIN\n", tag);
+	if (fd < 0) {
+		say("MAPS open errno=%d\n", errno);
+		return;
+	}
+	while ((n = read(fd, buf, sizeof(buf))) > 0)
+		write(1, buf, n);
+	close(fd);
+	say("MAPS %s END\n", tag);
+}
+
+static int child_main(int info_fd)
+{
+	struct child_info info;
+	int base_lines, base_rwxp, after_lines, after_rwxp;
+	int base_smaps, base_smaps_rwxp, after_smaps, after_smaps_rwxp;
+	int i;
+
+	if (setgid(10000) != 0 || setuid(10000) != 0) {
+		say("CHILD setuid failed errno=%d\n", errno);
+		return 2;
+	}
+	{
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = crash_handler;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSEGV, &sa, NULL);
+		sigaction(SIGBUS, &sa, NULL);
+	}
+	dump_maps("CHILD_BASELINE");
+	if (maps_stats("/proc/self/maps", &base_lines, &base_rwxp) != 0 ||
+	    maps_stats("/proc/self/smaps", &base_smaps, &base_smaps_rwxp) != 0) {
+		say("CHILD baseline maps failed\n");
+		return 2;
+	}
+	say("CHILD baseline uid=%d marker_addr=0x%llx lines=%d rwxp=%d smaps_lines=%d\n",
+	    getuid(), (unsigned long long)&marker, base_lines, base_rwxp,
+	    base_smaps);
+
+	info.pid = getpid();
+	info.reserved = 0;
+	info.marker_addr = (uint64_t)(uintptr_t)&marker;
+	if (write(info_fd, &info, sizeof(info)) != sizeof(info)) {
+		say("CHILD info pipe write failed\n");
+		return 2;
+	}
+	close(info_fd);
+
+	for (i = 0; i < 150; i++) {
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+		nanosleep(&ts, NULL);
+		if (marker == MAGIC)
+			break;
+	}
+	if (marker != MAGIC) {
+		say("CHILD timeout marker=0x%llx\n",
+		    (unsigned long long)marker);
+		return 3;
+	}
+	say("CHILD marker observed value=0x%llx\n",
+	    (unsigned long long)marker);
+	print_tracerpid();
+	if (maps_stats("/proc/self/maps", &after_lines, &after_rwxp) == 0 &&
+	    maps_stats("/proc/self/smaps", &after_smaps, &after_smaps_rwxp) == 0) {
+		say("CHILD after uid=%d lines=%d rwxp=%d delta_lines=%d smaps_delta=%d\n",
+		    getuid(), after_lines, after_rwxp,
+		    after_lines - base_lines, after_smaps - base_smaps);
+	} else {
+		say("CHILD after maps failed\n");
+		return 4;
+	}
+	dump_maps("CHILD_AFTER");
+	usleep(300000);
+	return (after_lines == base_lines && after_rwxp == 0 &&
+		after_smaps == base_smaps && after_smaps_rwxp == 0) ? 0 : 5;
+}
+
+static int root_file_check(pid_t pid, unsigned long injected, const char *kind)
+{
+	char path[64];
+	char *buf;
+	int n, found_range = 0, rwxp = 0;
+
+	snprintf(path, sizeof(path), "/proc/%d/%s", pid, kind);
+	buf = read_all(path, &n);
+	if (!buf || n <= 0) {
+		printf("ROOT %s read failed\n", kind);
+		free(buf);
+		return -1;
+	}
+	for (char *line = buf; line && *line; ) {
+		char *nl = strchr(line, '\n');
+		unsigned long start = 0, end = 0;
+
+		if (nl)
+			*nl = 0;
+		if (sscanf(line, "%lx-%lx", &start, &end) == 2 &&
+		    start == injected && strstr(line, "rwxp")) {
+			found_range = 1;
+			rwxp++;
+		}
+		line = nl ? nl + 1 : NULL;
+	}
+	free(buf);
+	printf("ROOT %s injected=0x%lx raw_present=%d rwxp=%d hidden=%d\n",
+	       kind, (unsigned long)injected, found_range, rwxp,
+	       !found_range);
+	return found_range;
+}
+
+int main(void)
+{
+	int fd, pfd[2], status;
+	pid_t pid;
+	struct child_info info;
+	struct tr1inj_req req;
+	long r;
+
+	setbuf(stdout, NULL);
+	fd = open("/dev/tr1inj", O_RDONLY);
+	if (fd < 0) {
+		printf("FAIL open /dev/tr1inj errno=%d (%s)\n", errno,
+		       strerror(errno));
+		return 1;
+	}
+	if (pipe(pfd) != 0) {
+		printf("FAIL pipe errno=%d\n", errno);
+		return 1;
+	}
+	pid = fork();
+	if (pid < 0) {
+		printf("FAIL fork errno=%d\n", errno);
+		return 1;
+	}
+	if (pid == 0) {
+		close(fd);
+		close(pfd[0]);
+		_exit(child_main(pfd[1]));
+	}
+	close(pfd[1]);
+	if (read(pfd[0], &info, sizeof(info)) != sizeof(info)) {
+		printf("FAIL child info read\n");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return 1;
+	}
+	close(pfd[0]);
+	printf("ROOT child pid=%u marker_addr=0x%llx\n", info.pid,
+	       (unsigned long long)info.marker_addr);
+
+	memset(&req, 0, sizeof(req));
+	req.pid = info.pid;
+	req.marker_addr = info.marker_addr;
+	req.magic = MAGIC;
+	errno = 0;
+	r = ioctl(fd, PROTO_IOC_INJECT, &req);
+	printf("ROOT ioctl r=%ld errno=%d injected=0x%llx\n", r, errno,
+	       (unsigned long long)req.addr);
+	close(fd);
+	if (r != 0) {
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return 1;
+	}
+	usleep(100000);
+	if (root_file_check(pid, (unsigned long)req.addr, "maps") != 1 ||
+	    root_file_check(pid, (unsigned long)req.addr, "smaps") != 1)
+		printf("ROOT raw maps visibility check failed\n");
+	if (waitpid(pid, &status, 0) < 0) {
+		printf("FAIL waitpid errno=%d\n", errno);
+		return 1;
+	}
+	printf("ROOT child status=%d exited=%d code=%d\n", status,
+	       WIFEXITED(status), WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+}
