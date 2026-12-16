@@ -1,0 +1,102 @@
+# tr1inj_proto KernelSU modülü (prototip)
+
+- Sürüm: @VERSION@
+- Hedef KMI: @KMIS@
+- Gömülü vermagic release: @RELEASES@
+- Modül durumu: imzasız `.ko` (stok imza anahtarıyla imzalanmadı).
+
+## Bu ZIP ne kurar?
+
+`tr1inj_proto.ko` deneysel bir çekirdek modülüdür. `/dev/tr1inj` adlı bir misc
+cihazı (0600) oluşturur, birkaç kprobe/kretprobe kaydeder ve `dmesg` içine
+`tr1inj_proto: ready` yazar. KernelSU/KazeSU `preinit` aşamasında `insmod` ile
+sonraki açılışta yüklenir.
+
+## Bu ne YAPMAZ?
+
+- Bir Zygisk modülü değildir. Zygisk API'si, zygote kancası, Zygisk servisi veya
+  uygulama başlatma bildirimi içermez.
+- Yüklendiği anda hiçbir uygulamaya enjeksiyon yapmaz. Enjeksiyon için root
+  (`CAP_SYS_ADMIN`) bir kullanıcı programının `/dev/tr1inj` üzerine
+  `PROTO_IOC_INJECT` ioctl'ini göndermesi gerekir.
+- Bu ZIP'te böyle bir tetikleyici, test koşucusu, daemon veya otomatik
+  uygulama başlatıcı **yoktur**. Proje test koşucusu ayrıdır ve QEMU testi
+  içindir. Kurulumdan sonra cihazda enjeksiyon kendiliğinden çalışmaz.
+
+## İçerik
+
+- `module.prop` — KernelSU modül bilgileri.
+- `ko/<KMI>/tr1inj_proto.ko` — KMI başına çekirdek modülü.
+- `customize.sh` — kurulumda cihazın çekirdek sürümünü denetler ve uygun `.ko`
+  dosyasını `preinit/kmod/` altına kopyalar.
+- `preinit/preinit.conf` — `insmod? kmod/tr1inj_proto.ko` ile modülü yükler;
+  yükleme başarısız olsa bile açılışı engellemez.
+- `README.md` — bu dosya.
+
+## Yükleme yöntemi
+
+Kurulumda KernelSU/KazeSU'nun **yerleşik `preinit` `insmod`** eylemi kullanılır.
+`lkmloader.ko` incelendi ve ZIP'e konmadı: `lkmloader` ihraç edilmemiş
+sembolleri yamalar ve çekirdeğin iç `load_module` yolunu çağırır; modül imza
+denetimini atlatmaz. Bu modül doğrulayıcıdan geçen yalnızca KMI sembollerini
+içe aktardığı için `lkmloader`'a ihtiyaç yoktur. Yerleşik `preinit` `insmod`,
+SELinux politikası yüklenmeden önce çalışan resmi ve daha güvenli yoldur.
+
+## Kurulum
+
+1. Telefonda sürümü kontrol edin: `adb shell uname -r`. Çıktı yukarıdaki
+   vermagic release ile aynı olmalıdır. Farklıysa bu ZIP cihazınıza uymaz;
+   GitHub Actions'taki **Build KernelSU module** workflow'unu `release`
+   girdisiyle (`uname -r` çıktısı) yeniden çalıştırın. Farklı bir OTA
+   sürümünde `gki_tag` ve `gki_build_id` girdilerini de o sürüme karşılık
+   gelen GKI tag'i ve CI build numarasıyla güncelleyin; workflow bu üç
+   değerin birbiriyle uyuşmadığını derlemeden önce reddeder.
+2. KernelSU/KazeSU yöneticisinde **Modules → Install** (veya modül kur)
+   seçeneğiyle bu ZIP'i kurun.
+3. Cihazı yeniden başlatın. `customize.sh` uyumsuz çekirdekte kurulumu zaten
+   iptal eder.
+4. Doğrulama:
+   ```sh
+   adb shell ls -l /dev/tr1inj
+   adb shell dmesg | grep -E 'tr1inj_proto|version magic|Protected symbol|module verification'
+   ```
+   Başarılı yüklemede `tr1inj_proto: ready` görünür. Modül listesinde
+   `tr1inj_proto` görünür (`cat /proc/modules`).
+
+`preinit` yalnızca standart açılışta ve KernelSU/KazeSU `preinit` desteğiyle
+çalışır. `late-load` modunda veya `preinit=0` ile başlatılan çekirdekte bu
+otomatik yükleme çalışmaz. Böyle bir durumda `.ko` dosyasını root kabuğundan
+kendi yönteminizle (ör. `insmod` veya `lkmloader.ko`) yükleyebilirsiniz:
+`/data/adb/modules/tr1inj_proto/ko/android16-6.12/tr1inj_proto.ko`.
+
+## İmza ve `CONFIG_MODULE_SIG_FORCE`
+
+Bu `.ko` **imzasızdır**; workflow sahte anahtar üretmez ve repoda/ZIP'te özel
+anahtar yoktur. Stok GKI çekirdekleri genellikle `CONFIG_MODULE_SIG_PROTECT`
+kullanır ve KMI izin listesindeki sembolleri kullanan imzasız modüllerin
+yüklenmesine izin verir. Ancak cihazınızda `CONFIG_MODULE_SIG_FORCE=y` veya
+`module.sig_enforce=1` / `/sys/module/module/parameters/sig_enforce` değeri `Y`
+ise çekirdek imzasız veya güvenilmeyen imzalı modülü reddeder
+(`module verification failed` / `EKEYREJECTED` / `Operation not permitted`).
+O durumda modülü cihazın güvendiği sertifikaya ait özel anahtarla
+(`CONFIG_MODULE_SIG_HASH`, bu ağaçta genellikle `sha1`) imzalamak gerekir;
+`build-module.sh --sign-key ... --sign-cert ...` bunu destekler. Anahtarı
+repoya koymayın. Kurulumda `sig_enforce=Y` görülürse `customize.sh` uyarı basar.
+
+## Kaldırma
+
+KernelSU/KazeSU yöneticisinden modülü kaldırın ve yeniden başlatın. Modül
+yüklüyken canlı bir enjeksiyon haritası varsa `rmmod tr1inj_proto` başarısız
+olur veya bekler; yeniden başlatma temiz kaldırır.
+
+## Bilinen sınırlar
+
+- Yalnızca `@KMIS@` hedeflenir. Değişmeyen kaynak `PROCMAP_QUERY` gibi 6.12
+  API'lerine dayandığı için daha eski DDK KMI'leri bu workflow'da derlenmez.
+- Release dizesi cihazın `uname -r` çıktısıyla birebir aynı olmalıdır; OTA
+  sonrası sürüm değişirse modül yeniden derlenmelidir.
+- Bu ZIP cihazda değil, QEMU ve derleme/doğrulama testleriyle sınanmıştır.
+  OEM çekirdek yapılandırması, SELinux/verified boot kuralları veya KMI dışı
+  sembol kullanımı yüklemeyi engelleyebilir.
+- Prototip yalnızca araştırma amaçlıdır; günlük kullanım için hazır bir
+  enjeksiyon aracı veya Zygisk alternatifi değildir.

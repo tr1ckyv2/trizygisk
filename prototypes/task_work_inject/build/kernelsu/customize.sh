@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Sourced by the KernelSU/KazeSU module installer after extraction.
+
+tr1inj_release="$(uname -r 2>/dev/null)"
+case "$tr1inj_release" in
+@KMI_CASES@
+    *)
+        abort "tr1inj_proto: bu ZIP bu cekirdek icin degil (uname -r: $tr1inj_release). Desteklenen: @KMIS@."
+        ;;
+esac
+
+tr1inj_src="$MODPATH/ko/$tr1inj_kmi/tr1inj_proto.ko"
+if [ ! -f "$tr1inj_src" ]; then
+    abort "tr1inj_proto: $tr1inj_kmi icin modul ZIP icinde yok."
+fi
+
+mkdir -p "$MODPATH/preinit/kmod" || abort "tr1inj_proto: preinit dizini olusturulamadi."
+cp -f "$tr1inj_src" "$MODPATH/preinit/kmod/tr1inj_proto.ko" \
+    || abort "tr1inj_proto: modul preinit icin kopyalanamadi."
+chmod 0644 "$MODPATH/preinit/kmod/tr1inj_proto.ko"
+
+if [ -r /sys/module/module/parameters/sig_enforce ] \
+    && [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = "Y" ]; then
+    ui_print "! tr1inj_proto: sig_enforce=Y; imzasiz modul cekirdek tarafindan reddedilebilir."
+fi
+
+ui_print "- tr1inj_proto: $tr1inj_kmi modulu preinit icin hazirlandi (sonraki acilista yuklenir)."
+ui_print "- Not: Bu modul tek basina enjeksiyon yapmaz; ZIP icindeki README.md dosyasini okuyun."

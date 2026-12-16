@@ -1,0 +1,183 @@
+name: Build KernelSU module
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Stock kernel release from `uname -r` (android16-6.12 KMI)
+        required: false
+        default: 6.12.97-android16-7-g68cbc68b62af-ab17208047-4k
+        type: string
+      gki_tag:
+        description: GKI source tag matching the release
+        required: false
+        default: android16-6.12-2026-12_r2
+        type: string
+      gki_build_id:
+        description: ci.android.com kernel_aarch64 build ID matching the release
+        required: false
+        default: "17208047"
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verifier:
+    name: Build module verifier
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build tr1inj_module_check
+        run: cargo build --locked --release -p tr1inj-check --bin tr1inj_module_check
+
+      - name: Upload verifier
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj_module_check
+          path: target/release/tr1inj_module_check
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build and verify tr1inj_proto.ko
+    needs: verifier
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/ylarod/ddk-min:android16-6.12-20261202
+    env:
+      RELEASE: ${{ inputs.release || '6.12.97-android16-7-g68cbc68b62af-ab17208047-4k' }}
+      GKI_TAG: ${{ inputs.gki_tag || 'android16-6.12-2026-12_r2' }}
+      GKI_BUILD_ID: ${{ inputs.gki_build_id || '17208047' }}
+      ARCH: arm64
+      LLVM: "1"
+      LLVM_IAS: "1"
+      CROSS_COMPILE: aarch64-linux-gnu-
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download verifier
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj_module_check
+          path: verifier
+
+      - name: Compute module version
+        id: meta
+        run: |
+          set -euo pipefail
+          chmod +x verifier/tr1inj_module_check
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "Building tr1inj_proto for $RELEASE (version $short_sha)"
+
+      - name: Prepare exact stock GKI tree
+        run: |
+          set -euo pipefail
+          # Free space used by the DDK image's stale 6.12.76 source/kdir.
+          rm -rf /opt/ddk/src/android16-6.12 /opt/ddk/kdir/android16-6.12
+          bash prototypes/task_work_inject/build/prepare-gki-tree.sh \
+            --tag "$GKI_TAG" \
+            --build-id "$GKI_BUILD_ID" \
+            --release "$RELEASE" \
+            --src /tmp/tr1inj-gki/src \
+            --kdir /tmp/tr1inj-gki/kdir \
+            --work /tmp/tr1inj-gki/artifacts \
+            --jobs 2
+
+      - name: Build and verify module
+        run: |
+          set -euo pipefail
+          export TR1INJ_MODULE_CHECK="$PWD/verifier/tr1inj_module_check"
+          export TR1INJ_SKIP_BTF=1
+          bash prototypes/task_work_inject/build/build-module.sh \
+            --kdir /tmp/tr1inj-gki/kdir \
+            --release "$RELEASE" \
+            --symvers /tmp/tr1inj-gki/artifacts/kernel_aarch64_Module.symvers \
+            --kmi /tmp/tr1inj-gki/artifacts/abi_symbollist.raw \
+            --out dist/ko \
+            --jobs 2
+
+      - name: Upload verified module
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj_proto-ko-${{ steps.meta.outputs.short_sha }}
+          path: dist/ko/tr1inj_proto.ko
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package KernelSU ZIP
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      RELEASE: ${{ inputs.release || '6.12.97-android16-7-g68cbc68b62af-ab17208047-4k' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download verified module
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj_proto-ko-${{ needs.build.outputs.short_sha }}
+          path: dist/ko
+
+      - name: Package KernelSU ZIP
+        run: |
+          set -euo pipefail
+          short_sha="${{ needs.build.outputs.short_sha }}"
+          bash prototypes/task_work_inject/build/package-ksu-zip.sh \
+            --version "$short_sha" \
+            --ko "android16-6.12=dist/ko/tr1inj_proto.ko" \
+            --release "android16-6.12=$RELEASE" \
+            --out "dist/tr1inj_proto-ksu-${short_sha}.zip"
+
+      - name: Upload KernelSU ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj_proto-ksu-${{ needs.build.outputs.short_sha }}
+          path: dist/tr1inj_proto-ksu-${{ needs.build.outputs.short_sha }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish tag release asset
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download KernelSU ZIP
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj_proto-ksu-${{ needs.build.outputs.short_sha }}
+          path: dist
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          zip="dist/tr1inj_proto-ksu-${{ needs.build.outputs.short_sha }}.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$zip" --clobber
+          else
+            gh release create "$TAG" "$zip" \
+              --title "$TAG" \
+              --notes "tr1inj_proto KernelSU module ZIP for android16-6.12 (unsigned prototype; see README.md inside the ZIP)."
+          fi
