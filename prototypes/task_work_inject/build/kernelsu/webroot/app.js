@@ -710,10 +710,6 @@
       outLines.push("=== bilinen config farklari ===");
       outLines.push(benign.join("\n"));
     }
-    if (mismatches.length) {
-      outLines.push("=== config farklari ===");
-      outLines.push(mismatches.join("\n"));
-    }
     outLines.push("=== cihaz config (secili) ===");
     outLines.push(r.out);
     var output = outLines.join("\n");
