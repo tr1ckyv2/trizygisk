@@ -1,21 +1,46 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Minimal Zygisk API v5 entry scaffold for `tr1inj_proto`.
+//! Zygisk API v5 module for `tr1inj_proto`.
 //!
-//! This first conversion step only registers a module and exposes inert
-//! specialization callbacks. It does not hook JNI or PLT symbols, does not
-//! touch `/dev/tr1inj`, and does not change the preinit/lkmloader path.
+//! The module is inert by default. It only connects to the root companion
+//! when `zygisk/target.conf` in the module directory lists the process name.
+//! In that case `preAppSpecialize` opens and exempts the companion socket,
+//! and `postAppSpecialize` (after the app UID is active) asks the companion
+//! to send `PROTO_IOC_INJECT` to `/dev/tr1inj`. It does not hook JNI or PLT
+//! symbols and does not change the preinit/lkmloader path.
+
+mod companion;
+mod procfs;
+mod protocol;
+mod target;
 
 use core::cell::UnsafeCell;
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr;
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::ffi::CStr;
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
 
-/// Zygisk module API version implemented by this scaffold.
+use protocol::{CompanionRequest, CompanionResponse, RESPONSE_LEN};
+
+/// Zygisk module API version implemented by this module.
 pub const ZYGISK_API_VERSION: c_long = 5;
+
+/// Kernel injection magic used by the prototype test runner.
+pub const INJECT_MAGIC: u64 = 0x5452_314a_4e4a_4543;
 
 /// C function pointer type for `ApiTable::registerModule`.
 pub type RegisterModuleFn =
     unsafe extern "C" fn(table: *mut ApiTable, module: *mut ModuleAbi) -> bool;
+/// C function pointer type for `ApiTable::exemptFd`.
+pub type ExemptFdFn = unsafe extern "C" fn(fd: c_int) -> bool;
+/// C function pointer type for `ApiTable::connectCompanion`.
+pub type ConnectCompanionFn = unsafe extern "C" fn(impl_: *mut c_void) -> c_int;
+/// C function pointer type for `ApiTable::getModuleDir`.
+pub type GetModuleDirFn = unsafe extern "C" fn(impl_: *mut c_void) -> c_int;
 /// C callback type for pre-app specialization.
 pub type PreAppSpecializeFn = unsafe extern "C" fn(module: *mut c_void, args: *mut c_void);
 /// C callback type for post-app specialization.
@@ -26,20 +51,17 @@ pub type PreServerSpecializeFn = unsafe extern "C" fn(module: *mut c_void, args:
 pub type PostServerSpecializeFn = unsafe extern "C" fn(module: *mut c_void, args: *const c_void);
 
 /// Zygisk API v5 `api_table` layout passed to `zygisk_module_entry`.
-///
-/// Fields after `register_module` are kept as raw pointers because this
-/// scaffold does not call them yet; pointer layout matches the C ABI.
 #[repr(C)]
 pub struct ApiTable {
     pub impl_: *mut c_void,
     pub register_module: Option<RegisterModuleFn>,
     pub hook_jni_native_methods: *mut c_void,
     pub plt_hook_register: *mut c_void,
-    pub exempt_fd: *mut c_void,
+    pub exempt_fd: Option<ExemptFdFn>,
     pub plt_hook_commit: *mut c_void,
-    pub connect_companion: *mut c_void,
+    pub connect_companion: Option<ConnectCompanionFn>,
     pub set_option: *mut c_void,
-    pub get_module_dir: *mut c_void,
+    pub get_module_dir: Option<GetModuleDirFn>,
     pub get_flags: *mut c_void,
 }
 
@@ -53,6 +75,49 @@ pub struct ModuleAbi {
     pub pre_server_specialize: Option<PreServerSpecializeFn>,
     pub post_server_specialize: Option<PostServerSpecializeFn>,
 }
+
+/// Zygisk API v5 `AppSpecializeArgs` layout.
+///
+/// C++ reference fields are pointers on this ABI. Optional pointers are only
+/// present for API v5 (`mount_sysprop_overrides`).
+#[repr(C)]
+pub struct AppSpecializeArgs {
+    pub uid: *mut c_int,
+    pub gid: *mut c_int,
+    pub gids: *mut c_void,
+    pub runtime_flags: *mut c_int,
+    pub rlimits: *mut c_void,
+    pub mount_external: *mut c_int,
+    pub se_info: *mut c_void,
+    pub nice_name: *mut *mut c_void,
+    pub instruction_set: *mut c_void,
+    pub app_data_dir: *mut c_void,
+    pub fds_to_ignore: *mut c_void,
+    pub is_child_zygote: *mut c_void,
+    pub is_top_app: *mut c_void,
+    pub pkg_data_info_list: *mut c_void,
+    pub whitelisted_data_info_list: *mut c_void,
+    pub mount_data_dirs: *mut c_void,
+    pub mount_storage_dirs: *mut c_void,
+    pub mount_sysprop_overrides: *mut c_void,
+}
+
+#[derive(Clone, Copy)]
+struct ApiHandles {
+    impl_: *mut c_void,
+    env: *mut c_void,
+    exempt_fd: Option<ExemptFdFn>,
+    connect_companion: Option<ConnectCompanionFn>,
+    get_module_dir: Option<GetModuleDirFn>,
+}
+
+// SAFETY: The handles are only read from Zygisk callbacks in the owning
+// process; raw pointers are immutable for the process lifetime.
+unsafe impl Send for ApiHandles {}
+
+static API_HANDLES: Mutex<Option<ApiHandles>> = Mutex::new(None);
+static PENDING_FD: AtomicI32 = AtomicI32::new(-1);
+static MARKER: AtomicU64 = AtomicU64::new(0);
 
 struct AbiCell(UnsafeCell<ModuleAbi>);
 
@@ -69,7 +134,11 @@ static MODULE_ABI: AbiCell = AbiCell(UnsafeCell::new(ModuleAbi {
     post_server_specialize: Some(post_server_specialize),
 }));
 
-unsafe fn register_with(table: *mut ApiTable) -> bool {
+fn current_handles() -> Option<ApiHandles> {
+    API_HANDLES.lock().ok().and_then(|guard| *guard)
+}
+
+unsafe fn register_with(table: *mut ApiTable, env: *mut c_void) -> bool {
     if table.is_null() {
         return false;
     }
@@ -78,10 +147,23 @@ unsafe fn register_with(table: *mut ApiTable) -> bool {
         return false;
     };
     let abi = MODULE_ABI.0.get();
-    unsafe {
+    let registered = unsafe {
         (*abi).impl_ = abi.cast::<c_void>();
         register_module(table, abi)
+    };
+    if registered {
+        let handles = ApiHandles {
+            impl_: api.impl_,
+            env,
+            exempt_fd: api.exempt_fd,
+            connect_companion: api.connect_companion,
+            get_module_dir: api.get_module_dir,
+        };
+        if let Ok(mut guard) = API_HANDLES.lock() {
+            *guard = Some(handles);
+        }
     }
+    registered
 }
 
 /// Zygisk module entry point exported for Magisk/KernelSU Zygisk.
@@ -89,28 +171,156 @@ unsafe fn register_with(table: *mut ApiTable) -> bool {
 /// # Safety
 ///
 /// `api` must be null or point to a valid Zygisk API table for the lifetime
-/// of this call. `env` is accepted for ABI compatibility and is not used.
+/// of this call. `env` is the JNI environment used to read process names.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zygisk_module_entry(api: *mut ApiTable, env: *mut c_void) {
-    let _ = env;
-    let _ = unsafe { register_with(api) };
+    let _ = unsafe { register_with(api, env) };
 }
 
-/// Zygisk root companion entry point (inert until Task 3).
+/// Zygisk root companion entry point.
 ///
 /// # Safety
 ///
 /// `client` must be a socket fd owned by Zygisk, or a negative value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zygisk_companion_entry(client: c_int) {
-    if client >= 0 {
-        let _ = unsafe { close(client) };
+    unsafe { companion::run_companion(client) };
+}
+
+type GetStringUtfCharsFn =
+    unsafe extern "C" fn(env: *mut c_void, string: *mut c_void, is_copy: *mut u8) -> *const c_char;
+type ReleaseStringUtfCharsFn =
+    unsafe extern "C" fn(env: *mut c_void, string: *mut c_void, chars: *const c_char);
+
+const JNI_GET_STRING_UTF_CHARS_INDEX: usize = 169;
+const JNI_RELEASE_STRING_UTF_CHARS_INDEX: usize = 170;
+
+unsafe fn jni_string(env: *mut c_void, string_ref: *mut *mut c_void) -> Option<String> {
+    if env.is_null() || string_ref.is_null() {
+        return None;
+    }
+    let jstring = unsafe { *string_ref };
+    if jstring.is_null() {
+        return None;
+    }
+    let table = unsafe { *(env as *const *const *const c_void) };
+    if table.is_null() {
+        return None;
+    }
+    let get_ptr = unsafe { *table.add(JNI_GET_STRING_UTF_CHARS_INDEX) };
+    let release_ptr = unsafe { *table.add(JNI_RELEASE_STRING_UTF_CHARS_INDEX) };
+    if get_ptr.is_null() || release_ptr.is_null() {
+        return None;
+    }
+    let get: GetStringUtfCharsFn = unsafe { core::mem::transmute(get_ptr) };
+    let release: ReleaseStringUtfCharsFn = unsafe { core::mem::transmute(release_ptr) };
+    let chars = unsafe { get(env, jstring, ptr::null_mut()) };
+    if chars.is_null() {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(chars) }
+        .to_str()
+        .ok()
+        .map(str::to_owned);
+    unsafe { release(env, jstring, chars) };
+    name
+}
+
+unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, args: *mut c_void) {
+    let args = args.cast::<AppSpecializeArgs>();
+    if args.is_null() {
+        return;
+    }
+    let args = unsafe { &*args };
+    let Some(handles) = current_handles() else {
+        return;
+    };
+    let Some(process_name) = (unsafe { jni_string(handles.env, args.nice_name) }) else {
+        return;
+    };
+    let Some(get_module_dir) = handles.get_module_dir else {
+        return;
+    };
+    let dir_fd = unsafe { get_module_dir(handles.impl_) };
+    if dir_fd < 0 {
+        return;
+    }
+    let config = target::read_target_config(dir_fd);
+    unsafe {
+        close(dir_fd);
+    }
+    let Some(config) = config else {
+        return;
+    };
+    if !target::target_matches(&config, &process_name) {
+        return;
+    }
+    let Some(connect_companion) = handles.connect_companion else {
+        return;
+    };
+    let socket_fd = unsafe { connect_companion(handles.impl_) };
+    if socket_fd < 0 {
+        return;
+    }
+    let exempted = handles
+        .exempt_fd
+        .map(|exempt_fd| unsafe { exempt_fd(socket_fd) })
+        .unwrap_or(false);
+    if !exempted {
+        unsafe {
+            close(socket_fd);
+        }
+        return;
+    }
+    if PENDING_FD
+        .compare_exchange(-1, socket_fd, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        unsafe {
+            close(socket_fd);
+        }
     }
 }
 
-unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, _args: *mut c_void) {}
-
-unsafe extern "C" fn post_app_specialize(_module: *mut c_void, _args: *const c_void) {}
+unsafe extern "C" fn post_app_specialize(_module: *mut c_void, _args: *const c_void) {
+    let socket_fd = PENDING_FD.swap(-1, Ordering::SeqCst);
+    if socket_fd < 0 {
+        return;
+    }
+    let mut stream = unsafe { UnixStream::from_raw_fd(socket_fd) };
+    let pid = unsafe { getpid() };
+    let uid = unsafe { geteuid() };
+    if pid <= 1 || uid < procfs::PROTO_HIDE_MIN_UID {
+        return;
+    }
+    let Some(start_time) = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|text| procfs::parse_start_time(&text))
+    else {
+        return;
+    };
+    let marker_addr = &MARKER as *const AtomicU64 as u64;
+    let request = CompanionRequest {
+        pid: pid as u32,
+        uid,
+        start_time,
+        marker_addr,
+        inject_magic: INJECT_MAGIC,
+        flags: 0,
+    };
+    if stream.write_all(&request.encode()).is_err() {
+        return;
+    }
+    let mut response_buf = [0u8; RESPONSE_LEN];
+    if stream.read_exact(&mut response_buf).is_err() {
+        return;
+    }
+    if let Ok(response) = CompanionResponse::decode(&response_buf)
+        && response.status == protocol::STATUS_OK
+    {
+        let _ = MARKER.load(Ordering::SeqCst);
+    }
+}
 
 unsafe extern "C" fn pre_server_specialize(_module: *mut c_void, _args: *mut c_void) {}
 
@@ -118,13 +328,15 @@ unsafe extern "C" fn post_server_specialize(_module: *mut c_void, _args: *const 
 
 unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
+    fn getpid() -> c_int;
+    fn geteuid() -> u32;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::{offset_of, size_of};
-    use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI64};
 
     static SEEN_VERSION: AtomicI64 = AtomicI64::new(-1);
     static SEEN_IMPL: AtomicBool = AtomicBool::new(false);
@@ -164,11 +376,11 @@ mod tests {
             register_module,
             hook_jni_native_methods: ptr::null_mut(),
             plt_hook_register: ptr::null_mut(),
-            exempt_fd: ptr::null_mut(),
+            exempt_fd: None,
             plt_hook_commit: ptr::null_mut(),
-            connect_companion: ptr::null_mut(),
+            connect_companion: None,
             set_option: ptr::null_mut(),
-            get_module_dir: ptr::null_mut(),
+            get_module_dir: None,
             get_flags: ptr::null_mut(),
         }
     }
@@ -197,6 +409,25 @@ mod tests {
         unsafe { zygisk_companion_entry(-1) };
     }
 
+    #[test]
+    fn callbacks_are_inert_with_missing_args() {
+        unsafe {
+            pre_app_specialize(ptr::null_mut(), ptr::null_mut());
+            post_app_specialize(ptr::null_mut(), ptr::null());
+            pre_server_specialize(ptr::null_mut(), ptr::null_mut());
+            post_server_specialize(ptr::null_mut(), ptr::null());
+        }
+    }
+
+    #[test]
+    fn jni_string_rejects_null_arguments() {
+        unsafe {
+            assert!(jni_string(ptr::null_mut(), ptr::null_mut()).is_none());
+            let mut null_string = ptr::null_mut();
+            assert!(jni_string(ptr::null_mut(), &mut null_string).is_none());
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn api_table_layout_matches_zygisk_v5_abi() {
@@ -223,5 +454,15 @@ mod tests {
         assert_eq!(offset_of!(ModuleAbi, post_app_specialize), 24);
         assert_eq!(offset_of!(ModuleAbi, pre_server_specialize), 32);
         assert_eq!(offset_of!(ModuleAbi, post_server_specialize), 40);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn app_specialize_args_layout_matches_zygisk_v5_abi() {
+        assert_eq!(size_of::<AppSpecializeArgs>(), 144);
+        assert_eq!(offset_of!(AppSpecializeArgs, uid), 0);
+        assert_eq!(offset_of!(AppSpecializeArgs, nice_name), 56);
+        assert_eq!(offset_of!(AppSpecializeArgs, fds_to_ignore), 80);
+        assert_eq!(offset_of!(AppSpecializeArgs, mount_sysprop_overrides), 136);
     }
 }
