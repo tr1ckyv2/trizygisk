@@ -588,7 +588,9 @@
     });
     var errRe = /disagrees about version|version magic|Unknown symbol|module verification|no symbol version|no extended symbol version|invalid module format|Exec format error|Protected symbol|insmod.*failed/i;
     var errLines = all.filter(function (l) { return errRe.test(l) && /tr1inj|module_layout/i.test(l); });
-    var bugLines = all.filter(function (l) { return /BUG:|kernel panic|Oops|Call trace/i.test(l); });
+    var bugLines = all.filter(function (l) {
+      return /\bBUG:|\bBUG at\b|\bKernel panic\b|\bOops\b|\bUnable to handle kernel\b/i.test(l);
+    });
     var critical = all.filter(function (l) {
       if (/ksu_preinit.*\[tr1inj_proto\]/i.test(l)) {
         if (/retrying with kernel-required vermagic/i.test(l)) return false;
@@ -666,7 +668,7 @@
       "elif [ -r /proc/config ]; then CFG=\"$(cat /proc/config 2>/dev/null)\"; SRC=/proc/config; fi\n" +
       "if [ -z \"$CFG\" ]; then echo CONFIG_UNAVAILABLE; exit 0; fi\n" +
       "echo \"CONFIG_SOURCE=$SRC\"\n" +
-      "printf '%s\\n' \"$CFG\" | grep -E " + sq(regex) + " || true";
+      "echo \"$CFG\" | grep -E " + sq(regex) + " || true";
     var r = await execCapture(cmd);
     if (/CONFIG_UNAVAILABLE/.test(r.out)) {
       return { status: "skip", detail: "cihaz /proc/config.gz sunmuyor; config karşılaştırması atlandı", output: r.out };
