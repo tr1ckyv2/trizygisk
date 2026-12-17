@@ -18,22 +18,69 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           app = Path("prototypes/task_work_inject/build/kernelsu/webroot/app.js")
-          s = app.read_text()
-          old1 = r'''    var expected = META.expectedConfig || {};
-              var mismatches = [];
-              var missing = 0;
-              Object.keys(expected).forEach(function (key) {
-                if (actual[key] === undefined) { missing++; return; }
-                if (actual[key] !== expected[key]) {
-                  mismatches.push(key + ": ZIP beklenen " + expected[key] + ", cihaz " + actual[key]);
-                }
-              });
-              var outLines = [];
-              outLines.push("config_source=" + (/CONFIG_SOURCE=(\S+)/.exec(r.out) || [])[1]);
-              outLines.push("karsilastirilan_anahtar=" + Object.keys(expected).length + ", fark=" + mismatches.length + ", okunamayan=" + missing);
-              if (mismatches.length) {
-                outLines.push("=== config farklari ===");
-                outLines.push(mismatches.join("\n"));
-              }'''
-          old1 = '\n'.join(line.strip(' ') if i == 0 else line for i, line in enumerate(old1.split('\n')))
+          lines = app.read_text().split("\n")
+          start = next(i for i, l in enumerate(lines) if l == '    var expected = META.expectedConfig || {};')
+          end = next(i for i, l in enumerate(lines) if l == '    if (mismatches.length) {' and i > start)
+          new = [
+          '    var expected = META.expectedConfig || {};',
+          '    var benignKeys = {',
+          '      "CONFIG_TRIM_UNUSED_KSYMS": "derleme ağacı tüm sembolleri dışa aktarır; cihazdaki TRIM_UNUSED_KSYMS=y iken de lkmloader sembolleri /proc/kallsyms adresleriyle bağlar",',
+          '      "CONFIG_MODULE_SIG_PROTECT_LIST": "derleme ağacında korumalı modül listesi boş; cihazdaki liste yalnızca stok imzalı modüller içindir, lkmloader ile yüklenen modülü engellemez"',
+          '    };',
+          '    var mismatches = [];',
+          '    var benign = [];',
+          '    var missing = 0;',
+          '    Object.keys(expected).forEach(function (key) {',
+          '      if (actual[key] === undefined) { missing++; return; }',
+          '      if (actual[key] !== expected[key]) {',
+          '        var diffLine = key + ": ZIP beklenen " + expected[key] + ", cihaz " + actual[key];',
+          '        if (benignKeys[key]) benign.push(diffLine + " (" + benignKeys[key] + ")");',
+          '        else mismatches.push(diffLine);',
+          '      }',
+          '    });',
+          '    var outLines = [];',
+          '    outLines.push("config_source=" + (/CONFIG_SOURCE=(\\S+)/.exec(r.out) || [])[1]);',
+          '    outLines.push("karsilastirilan_anahtar=" + Object.keys(expected).length + ", fark=" + mismatches.length + ", bilinen_fark=" + benign.length + ", okunamayan=" + missing);',
+          '    if (mismatches.length) {',
+          '      outLines.push("=== config farklari ===");',
+          '      outLines.push(mismatches.join("\\n"));',
+          '    }',
+          '    if (benign.length) {',
+          '      outLines.push("=== bilinen config farklari ===");',
+          '      outLines.push(benign.join("\\n"));',
+          '    }',
+          ]
+          lines[start:end] = new
+          text = "\n".join(lines)
+          old2 = ('    if (mismatches.length) {\n'
+                  '      return { status: "fail", detail: "çekirdek config farkı (" + mismatches.length + "): " + mismatches[0], output: output };\n'
+                  '    }\n'
+                  '    if (missing > 0) {')
+          new2 = ('    if (mismatches.length) {\n'
+                  '      return { status: "fail", detail: "çekirdek config farkı (" + mismatches.length + "): " + mismatches[0], output: output };\n'
+                  '    }\n'
+                  '    if (benign.length) {\n'
+                  '      return { status: "warn", detail: "bilinen " + benign.length + " config farkı (lkmloader kapsamında engel değil): " + benign[0], output: output };\n'
+                  '    }\n'
+                  '    if (missing > 0) {')
+          assert old2 in text, "old2 not found"
+          text = text.replace(old2, new2, 1)
+          app.write_text(text)
+          readme = Path("prototypes/task_work_inject/build/kernelsu/README.md.in")
+          r = readme.read_text()
+          oldr = ('- cihazın `/proc/config.gz` ayarlarının ZIP'in derlendiği ayarlarla\n'
+                  '  karşılaştırması (varsa),')
+          newr = ('- cihazın `/proc/config.gz` ayarlarının ZIP'in derlendiği ayarlarla\n'
+                  '  karşılaştırması (varsa); derleme ağacı ile cihaz arasındaki bilinen\n'
+                  '  `CONFIG_TRIM_UNUSED_KSYMS` ve `CONFIG_MODULE_SIG_PROTECT_LIST` farkları\n'
+                  '  `lkmloader` kapsamında engel değildir ve UYARI olarak gösterilir,')
+          assert oldr in r, "readme pattern not found"
+          readme.write_text(r.replace(oldr, newr, 1))
           PY
+          node --check prototypes/task_work_inject/build/kernelsu/webroot/app.js
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/workflows/apply-configfix.yml
+          git add prototypes/task_work_inject/build/kernelsu/webroot/app.js prototypes/task_work_inject/build/kernelsu/README.md.in
+          git commit -m "fix(webui): show known build config differences as warning"
+          git push
