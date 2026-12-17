@@ -84,7 +84,8 @@ yükleme yolunu / hataları gösterir:
 - cihazın `/proc/config.gz` ayarlarının ZIP'in derlendiği ayarlarla
   karşılaştırması (varsa),
 - cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC'si (varsa;
-  farklıysa uyarı verir, çünkü `lkmloader` bu denetimi atlar),
+  farklıysa uyarı verir, çünkü `lkmloader` bu CRC'yi module kayıtlarına
+  yazarak yükler),
 - modül yüklüyse güvenli fonksiyonel testler: `tr1inj_runner device-smoke`
   (Normal, ProcPaths, ProcPaths2; fork edilen çocuk süreçler çıkar, kalıcı
   değişiklik bırakmaz, modülü kaldırmaz, `dmesg` temizlemez).

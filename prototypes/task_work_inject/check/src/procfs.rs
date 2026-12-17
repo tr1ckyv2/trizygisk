@@ -194,7 +194,9 @@ pub fn parse_rollup(text: &str) -> Option<RollupVals> {
 }
 
 pub fn rollup_equal(a: &RollupVals, b: &RollupVals) -> bool {
-    a.rss == b.rss && a.private_clean == b.private_clean && a.referenced == b.referenced
+    // Rss and Private_Clean change when the hidden VMA becomes visible.
+    // Referenced is approximate in the kernel and can drift on a real device.
+    a.rss == b.rss && a.private_clean == b.private_clean
 }
 
 fn delta(after: u64, base: u64) -> i64 {
@@ -219,13 +221,12 @@ pub fn compare_rollup_child(base: &RollupVals, after: &RollupVals) -> RollupComp
 }
 
 pub fn compare_rollup_root(base: &RollupVals, after: &RollupVals) -> RollupCompare {
-    // The leaked private clean executable VMA must change Rss, Private_Clean
-    // and Referenced by one page. PSS and dirty/shared counters can drift from
-    // unrelated child activity while it waits on the command pipe.
+    // The leaked private clean executable VMA must change Rss and Private_Clean
+    // by one page (4 kB). PSS, Referenced and dirty/shared counters can drift
+    // from unrelated activity while the child waits on the command pipe.
     let expected = |after: u64, base: u64, value: u64| after.wrapping_sub(base) == value;
     let ok = expected(after.rss, base.rss, 4)
-        && expected(after.private_clean, base.private_clean, 4)
-        && expected(after.referenced, base.referenced, 4);
+        && expected(after.private_clean, base.private_clean, 4);
     rollup_compare(base, after, ok)
 }
 
@@ -592,6 +593,7 @@ Referenced:            80 kB
         after.pss_dirty += 2;
         after.shared_clean += 1;
         after.private_dirty += 3;
+        after.referenced += 4;
         assert!(rollup_equal(&base, &after));
         let cmp = compare_rollup_child(&base, &after);
         assert_eq!(cmp.ok, 1);
@@ -628,7 +630,7 @@ Referenced:            80 kB
         assert_eq!(compare_rollup_root(&base, &after).ok, 0);
         after.private_clean -= 1;
         after.referenced += 1;
-        assert_eq!(compare_rollup_root(&base, &after).ok, 0);
+        assert_eq!(compare_rollup_root(&base, &after).ok, 1);
     }
 
     #[test]

@@ -592,6 +592,7 @@
     var critical = all.filter(function (l) {
       if (/ksu_preinit.*\[tr1inj_proto\]/i.test(l)) {
         if (/retrying with kernel-required vermagic/i.test(l)) return false;
+        if (/loader:\s*module_layout CRC set to 0x[0-9a-f]+ from device module/i.test(l)) return false;
         return /loader:|exited with [1-9]|timed out|timeout|failed|error|abort|killed by signal/i.test(l);
       }
       return (/tr1inj_proto/i.test(l) &&
@@ -789,7 +790,7 @@
     return {
       status: "warn",
       detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected +
-        "; lkmloader module_layout kontrolünü atlar, yükleme yine denenir",
+        "; lkmloader cihazdaki CRC'yi module kayıtlarına yazıp yükler",
       output: koPath + "\n" + r.out
     };
   }
