@@ -1,0 +1,39 @@
+name: apply-configfix
+on:
+  push:
+    paths:
+      - .github/workflows/apply-configfix.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Patch app.js and README
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          app = Path("prototypes/task_work_inject/build/kernelsu/webroot/app.js")
+          s = app.read_text()
+          old1 = r'''    var expected = META.expectedConfig || {};
+              var mismatches = [];
+              var missing = 0;
+              Object.keys(expected).forEach(function (key) {
+                if (actual[key] === undefined) { missing++; return; }
+                if (actual[key] !== expected[key]) {
+                  mismatches.push(key + ": ZIP beklenen " + expected[key] + ", cihaz " + actual[key]);
+                }
+              });
+              var outLines = [];
+              outLines.push("config_source=" + (/CONFIG_SOURCE=(\S+)/.exec(r.out) || [])[1]);
+              outLines.push("karsilastirilan_anahtar=" + Object.keys(expected).length + ", fark=" + mismatches.length + ", okunamayan=" + missing);
+              if (mismatches.length) {
+                outLines.push("=== config farklari ===");
+                outLines.push(mismatches.join("\n"));
+              }'''
+          old1 = '\n'.join(line.strip(' ') if i == 0 else line for i, line in enumerate(old1.split('\n')))
+          PY
