@@ -55,7 +55,7 @@
 - [x] Add `--zygisk-so PATH`, package it as `zygisk/arm64-v8a.so`, keep `preinit.conf` and lkmloader unchanged. Commit `5be932f`; artifact ZIP check shows `preinit/preinit.conf` unchanged and `preinit/bin/lkmloader` SHA-256 `c24a0a35...` unchanged.
 - [x] Update module description/README from "not a Zygisk module" to "minimal Zygisk module"; update WebUI file list and package tests. Commit `5be932f`; `customize.sh` checks the Zygisk file, `meta.js`/`app.js` verify its presence and SHA-256, and `package-ksu-zip-test.sh` covers both ZIP variants and missing `--zygisk-so`.
 - [x] Build prod ZIP with Zygisk stub. Commit `7ec681f`; CI run `49963536835` passed; custom workflow run `49963581567` passed; `tr1inj_proto-ksu-custom-7ec681f.zip` (SHA-256 `e922287b...`) contains `zygisk/arm64-v8a.so` (aarch64 ELF, 371568 bytes).
-- [ ] Install on device, confirm lkmloader/WebUI tests still pass and Zygisk loads the stub without app crashes. Not tested on device yet.
+- [x] Install on device, confirm lkmloader/WebUI tests still pass and Zygisk loads the stub without app crashes. Device report `tr1inj_proto-webui-report (6).txt` (build `7ec681f`): all steps GEÇTİ except the two known UYARI; `module_files` reports `zygisk/arm64-v8a.so` (371568 bytes, SHA-256 `e44397cc...` matching `meta.js`), `preinit/bin/lkmloader` SHA-256 unchanged (`c24a0a35...`), `tr1inj_proto: ready` in dmesg, `device-smoke` passed. The report confirms the file was installed; it does not prove Zygisk loaded the module or that the companion path ran (Task 4 device validation).
 
 ### Task 3: Root companion and kernel-device coordination
 
@@ -63,10 +63,10 @@
 - Modify: `prototypes/task_work_inject/zygisk/src/lib.rs`, new modules under `zygisk/src/`.
 - Read/reuse: `prototypes/task_work_inject/check/src/ioctl.rs` (`InjectReq`, `PROTO_IOC_INJECT`).
 
-- [ ] Implement the companion Unix socket protocol with fixed-size messages and unit tests.
-- [ ] Connect from `preAppSpecialize` only for an explicit target selector; default behavior stays inert.
-- [ ] Companion opens `/dev/tr1inj`, validates PID/start time/UID, and sends `PROTO_IOC_INJECT` with bounds checks.
-- [ ] Keep test-only paths behind `TR1INJ_TESTING`; no automatic injection in prod builds.
+- [x] Implement the companion Unix socket protocol with fixed-size messages and unit tests. Commit `dd9f2f4`: `protocol.rs` has 48-byte request and 24-byte response with magic/version/length checks; `procfs.rs` parses `starttime`, effective UID and writable `/proc/<pid>/maps` ranges; tests cover layout, rejects and bounds.
+- [x] Connect from `preAppSpecialize` only for an explicit target selector; default behavior stays inert. Commit `5c3ae2d`: `preAppSpecialize` reads the JNI process name, opens `zygisk/target.conf` relative to the module dir fd, connects and exempts the companion socket only on an exact match; no file means no connection. `postAppSpecialize` sends the request after the app UID is active.
+- [x] Companion opens `/dev/tr1inj`, validates PID/start time/UID, and sends `PROTO_IOC_INJECT` with bounds checks. Commit `1a98814`: companion rejects bad fields, verifies `/proc/<pid>/stat` start time, `/proc/<pid>/status` effective UID `>= 10000`, and that the marker address lies in a writable mapping; then sends one ioctl and returns fixed-size status/errno/address.
+- [x] Keep test-only paths behind `TR1INJ_TESTING`; no automatic injection in prod builds. Kernel test parameters and the `TR1INJ_TESTING` gate in `Makefile`/`tr1inj_proto.c` are unchanged; the ZIP ships no `zygisk/target.conf`, so prod installs stay inert without an explicit selector. README updated (`7f02cd7`). Host checks: `cargo test --workspace --locked` (89 tests, including 21 Zygisk tests), `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo fmt --all -- --check` passed; package test passed.
 
 ### Task 4: Zygisk app hooks and device validation
 
