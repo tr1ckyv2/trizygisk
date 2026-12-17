@@ -13,57 +13,63 @@ jobs:
         run: |
           python3 - <<'PY'
           import pathlib
-          p = pathlib.Path("prototypes/task_work_inject/check/src/procfs.rs")
-          s = p.read_text()
           def rep(s, old, new):
               assert old in s, old[:60]
               return s.replace(old, new, 1)
-          old = r'''pub fn rollup_equal(a: &RollupVals, b: &RollupVals) -> bool {
+          p = pathlib.Path("prototypes/task_work_inject/check/src/procfs.rs")
+          s = p.read_text()
+          old = '''pub fn rollup_equal(a: &RollupVals, b: &RollupVals) -> bool {
               a.rss == b.rss && a.private_clean == b.private_clean && a.referenced == b.referenced
-          }'''.replace('\n              ', '\n    ').replace('\n          ', '\n')
-          s = rep(s, old, '''pub fn rollup_equal(a: &RollupVals, b: &RollupVals) -> bool {
+          }'''
+          new = '''pub fn rollup_equal(a: &RollupVals, b: &RollupVals) -> bool {
               // Rss and Private_Clean change when the hidden VMA becomes visible.
               // Referenced is approximate in the kernel and can drift on a real device.
               a.rss == b.rss && a.private_clean == b.private_clean
-          }'''.replace('\n              ', '\n    ').replace('\n          ', '\n'))
+          }'''
+          s = rep(s, old, new)
           old = '''    // The leaked private clean executable VMA must change Rss, Private_Clean
               // and Referenced by one page. PSS and dirty/shared counters can drift from
               // unrelated child activity while it waits on the command pipe.
               let expected = |after: u64, base: u64, value: u64| after.wrapping_sub(base) == value;
               let ok = expected(after.rss, base.rss, 4)
                   && expected(after.private_clean, base.private_clean, 4)
-                  && expected(after.referenced, base.referenced, 4);'''.replace('\n              ', '\n    ').replace('\n          ', '\n')
+                  && expected(after.referenced, base.referenced, 4);'''
           new = '''    // The leaked private clean executable VMA must change Rss and Private_Clean
               // by one page (4 kB). PSS, Referenced and dirty/shared counters can drift
               // from unrelated activity while the child waits on the command pipe.
               let expected = |after: u64, base: u64, value: u64| after.wrapping_sub(base) == value;
               let ok = expected(after.rss, base.rss, 4)
-                  && expected(after.private_clean, base.private_clean, 4);'''.replace('\n              ', '\n    ').replace('\n          ', '\n')
+                  && expected(after.private_clean, base.private_clean, 4);'''
           s = rep(s, old, new)
           s = rep(s, '        after.private_dirty += 3;\n        assert!(rollup_equal(&base, &after));', '        after.private_dirty += 3;\n        after.referenced += 4;\n        assert!(rollup_equal(&base, &after));')
           s = rep(s, '        after.private_clean -= 1;\n        after.referenced += 1;\n        assert_eq!(compare_rollup_root(&base, &after).ok, 0);', '        after.private_clean -= 1;\n        after.referenced += 1;\n        assert_eq!(compare_rollup_root(&base, &after).ok, 1);')
           p.write_text(s)
           a = pathlib.Path("prototypes/task_work_inject/build/kernelsu/webroot/app.js")
           s = a.read_text()
-          o = r'''      if (/ksu_preinit.*\[tr1inj_proto\]/i.test(l)) {
+          old = '''      if (/ksu_preinit.*\\[tr1inj_proto\\]/i.test(l)) {
               if (/retrying with kernel-required vermagic/i.test(l)) return false;
               return /loader:|exited with [1-9]|timed out|timeout|failed|error|abort|killed by signal/i.test(l);
-          }'''.replace('\n              ', '\n        ').replace('\n          ', '\n')
-          n = r'''      if (/ksu_preinit.*\[tr1inj_proto\]/i.test(l)) {
+          }'''
+          new = '''      if (/ksu_preinit.*\\[tr1inj_proto\\]/i.test(l)) {
               if (/retrying with kernel-required vermagic/i.test(l)) return false;
-              if (/loader:\s*module_layout CRC set to 0x[0-9a-f]+ from device module/i.test(l)) return false;
+              if (/loader:\\s*module_layout CRC set to 0x[0-9a-f]+ from device module/i.test(l)) return false;
               return /loader:|exited with [1-9]|timed out|timeout|failed|error|abort|killed by signal/i.test(l);
-          }'''.replace('\n              ', '\n        ').replace('\n          ', '\n')
-          s = rep(s, o, n)
-          o = '      detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected +\n        "; lkmloader module_layout kontrolünü atlar, yükleme yine denenir",'
-          n = '      detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected +\n        "; lkmloader cihazdaki CRC'yi module kayıtlarına yazıp yükler",'
-          s = rep(s, o, n)
+          }'''
+          s = rep(s, old, new)
+          old = '''      detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected +
+              "; lkmloader module_layout kontrolünü atlar, yükleme yine denenir",'''
+          new = '''      detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected +
+              "; lkmloader cihazdaki CRC'yi module kayıtlarına yazıp yükler",'''
+          s = rep(s, old, new)
           a.write_text(s)
           r = pathlib.Path("prototypes/task_work_inject/build/kernelsu/README.md.in")
           s = r.read_text()
-          o = '- cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC\'si (varsa;\n  farklıysa uyarı verir, çünkü `lkmloader` bu denetimi atlar),'
-          n = '- cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC\'si (varsa;\n  farklıysa uyarı verir, çünkü `lkmloader` bu CRC\'yi module kayıtlarına\n  yazarak yükler),'
-          s = rep(s, o, n)
+          old = '''- cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC'si (varsa;
+            farklıysa uyarı verir, çünkü `lkmloader` bu denetimi atlar),'''
+          new = '''- cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC'si (varsa;
+            farklıysa uyarı verir, çünkü `lkmloader` bu CRC'yi module kayıtlarına
+            yazarak yükler),'''
+          s = rep(s, old, new)
           r.write_text(s)
           print("patched")
           PY
