@@ -44,8 +44,8 @@
 
 - [x] Step 1: Add the crate and ABI v5 structs/entry stubs with unit tests for struct layout, registration, null handling, and companion fd handling.
 - [x] Step 2: Add `build-zygisk.sh`; run host unit tests, clippy, fmt check, and script argument checks.
-- [ ] Step 3: Run CI and the custom-kernel workflow; confirm the `tr1inj-zygisk-stub` artifact builds and the existing prod ZIP artifact still succeeds unchanged.
-- [ ] Step 4: Record the resulting commit and next step.
+- [x] Step 3: Run CI and the custom-kernel workflow; confirm the `tr1inj-zygisk-stub` artifact builds and the existing prod ZIP artifact still succeeds unchanged. CI runs `49956742722` and `49956757469` passed. Custom workflow run `49956757389` passed all jobs (verifier, kernel module build, ZIP package); `tr1inj-zygisk-stub` artifact was uploaded (168038 bytes).
+- [x] Step 4: Record the resulting commit and next step. Commit `ac981d5` (`feat(zygisk): add API v5 entry scaffold and build script`). Next: Task 2, package `zygisk/arm64-v8a.so` in the ZIP without touching `preinit.conf` or lkmloader.
 
 ### Task 2: Package the Zygisk stub in the module ZIP
 
