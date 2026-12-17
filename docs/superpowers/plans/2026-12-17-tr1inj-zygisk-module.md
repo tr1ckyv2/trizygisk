@@ -52,9 +52,10 @@
 **Files:**
 - Modify: `prototypes/task_work_inject/build/package-ksu-zip.sh`, `kernelsu/customize.sh`, `kernelsu/README.md.in`, `tests/package-ksu-zip-test.sh`, `.github/workflows/build-module-custom.yml`, `webroot/app.js`/`meta.js` if file checks gain the new entry.
 
-- [ ] Add `--zygisk-so PATH`, package it as `zygisk/arm64-v8a.so`, keep `preinit.conf` and lkmloader unchanged.
-- [ ] Update module description/README from "not a Zygisk module" to "minimal Zygisk module"; update WebUI file list and package tests.
-- [ ] Build prod ZIP, install on device, confirm lkmloader/WebUI tests still pass and Zygisk loads the stub without app crashes.
+- [x] Add `--zygisk-so PATH`, package it as `zygisk/arm64-v8a.so`, keep `preinit.conf` and lkmloader unchanged. Commit `5be932f`; artifact ZIP check shows `preinit/preinit.conf` unchanged and `preinit/bin/lkmloader` SHA-256 `c24a0a35...` unchanged.
+- [x] Update module description/README from "not a Zygisk module" to "minimal Zygisk module"; update WebUI file list and package tests. Commit `5be932f`; `customize.sh` checks the Zygisk file, `meta.js`/`app.js` verify its presence and SHA-256, and `package-ksu-zip-test.sh` covers both ZIP variants and missing `--zygisk-so`.
+- [x] Build prod ZIP with Zygisk stub. Commit `7ec681f`; CI run `49963536835` passed; custom workflow run `49963581567` passed; `tr1inj_proto-ksu-custom-7ec681f.zip` (SHA-256 `e922287b...`) contains `zygisk/arm64-v8a.so` (aarch64 ELF, 371568 bytes).
+- [ ] Install on device, confirm lkmloader/WebUI tests still pass and Zygisk loads the stub without app crashes. Not tested on device yet.
 
 ### Task 3: Root companion and kernel-device coordination
 
