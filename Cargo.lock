@@ -18,3 +18,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "tr1inj-zygisk"
+version = "0.1.0"

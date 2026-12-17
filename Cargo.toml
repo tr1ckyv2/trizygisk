@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["tr1hook", "prototypes/task_work_inject/check"]
+members = [
+    "tr1hook",
+    "prototypes/task_work_inject/check",
+    "prototypes/task_work_inject/zygisk",
+]
 
 # kernel_lkm is built by Kbuild against a Rust-enabled GKI kernel tree (KDIR).
 exclude = ["kernel_lkm"]

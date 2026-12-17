@@ -1,0 +1,12 @@
+[package]
+name = "tr1inj-zygisk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Zygisk API v5 companion scaffold for tr1inj_proto"
+license = "GPL-2.0-only"
+
+[lib]
+name = "tr1inj_zygisk"
+path = "src/lib.rs"
+crate-type = ["cdylib"]

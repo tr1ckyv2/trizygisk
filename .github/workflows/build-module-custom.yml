@@ -75,6 +75,20 @@ jobs:
       - name: Build lkmloader for preinit
         run: bash prototypes/task_work_inject/build/build-lkmloader.sh --out dist/bin
 
+      - name: Install Android Rust target
+        run: rustup target add aarch64-linux-android
+
+      - name: Build Zygisk companion stub
+        run: bash prototypes/task_work_inject/build/build-zygisk.sh --out dist/zygisk --ndk "$ANDROID_NDK_HOME"
+
+      - name: Upload Zygisk companion stub
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj-zygisk-stub
+          path: dist/zygisk/arm64-v8a.so
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload verifier
         uses: actions/upload-artifact@v4
         with:
