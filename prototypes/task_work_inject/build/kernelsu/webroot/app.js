@@ -684,17 +684,32 @@
       actual[line.slice(0, eq)] = line.slice(eq + 1);
     });
     var expected = META.expectedConfig || {};
+    var benignKeys = {
+      "CONFIG_TRIM_UNUSED_KSYMS": "derleme ağacı tüm sembolleri dışa aktarır; cihazdaki TRIM_UNUSED_KSYMS=y iken de lkmloader sembolleri /proc/kallsyms adresleriyle bağlar",
+      "CONFIG_MODULE_SIG_PROTECT_LIST": "derleme ağacında korumalı modül listesi boş; cihazdaki liste yalnızca stok imzalı modüller içindir, lkmloader ile yüklenen modülü engellemez"
+    };
     var mismatches = [];
+    var benign = [];
     var missing = 0;
     Object.keys(expected).forEach(function (key) {
       if (actual[key] === undefined) { missing++; return; }
       if (actual[key] !== expected[key]) {
-        mismatches.push(key + ": ZIP beklenen " + expected[key] + ", cihaz " + actual[key]);
+        var diffLine = key + ": ZIP beklenen " + expected[key] + ", cihaz " + actual[key];
+        if (benignKeys[key]) benign.push(diffLine + " (" + benignKeys[key] + ")");
+        else mismatches.push(diffLine);
       }
     });
     var outLines = [];
     outLines.push("config_source=" + (/CONFIG_SOURCE=(\S+)/.exec(r.out) || [])[1]);
-    outLines.push("karsilastirilan_anahtar=" + Object.keys(expected).length + ", fark=" + mismatches.length + ", okunamayan=" + missing);
+    outLines.push("karsilastirilan_anahtar=" + Object.keys(expected).length + ", fark=" + mismatches.length + ", bilinen_fark=" + benign.length + ", okunamayan=" + missing);
+    if (mismatches.length) {
+      outLines.push("=== config farklari ===");
+      outLines.push(mismatches.join("\n"));
+    }
+    if (benign.length) {
+      outLines.push("=== bilinen config farklari ===");
+      outLines.push(benign.join("\n"));
+    }
     if (mismatches.length) {
       outLines.push("=== config farklari ===");
       outLines.push(mismatches.join("\n"));
@@ -704,6 +719,9 @@
     var output = outLines.join("\n");
     if (mismatches.length) {
       return { status: "fail", detail: "çekirdek config farkı (" + mismatches.length + "): " + mismatches[0], output: output };
+    }
+    if (benign.length) {
+      return { status: "warn", detail: "bilinen " + benign.length + " config farkı (lkmloader kapsamında engel değil): " + benign[0], output: output };
     }
     if (missing > 0) {
       return { status: "warn", detail: "config okunamadı: " + missing + " anahtar bulunamadı", output: output };

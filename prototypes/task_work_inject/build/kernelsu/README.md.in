@@ -82,7 +82,9 @@ yükleme yolunu / hataları gösterir:
   satırları; `module_layout`, `version magic`, `Unknown symbol`,
   `disagrees`, `module verification` hataları,
 - cihazın `/proc/config.gz` ayarlarının ZIP'in derlendiği ayarlarla
-  karşılaştırması (varsa),
+  karşılaştırması (varsa); derleme ağacı ile cihaz arasındaki bilinen
+  `CONFIG_TRIM_UNUSED_KSYMS` ve `CONFIG_MODULE_SIG_PROTECT_LIST` farkları
+  `lkmloader` kapsamında engel değildir ve UYARI olarak gösterilir,
 - cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC'si (varsa;
   farklıysa uyarı verir, çünkü `lkmloader` bu CRC'yi module kayıtlarına
   yazarak yükler),
