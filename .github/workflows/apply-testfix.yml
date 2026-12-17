@@ -14,7 +14,7 @@ jobs:
           python3 - <<'PY'
           import pathlib
           def rep(s, old, new):
-              assert old in s, old[:60]
+              assert old in s, old[:80]
               return s.replace(old, new, 1)
           p = pathlib.Path("prototypes/task_work_inject/check/src/procfs.rs")
           s = p.read_text()
@@ -47,19 +47,19 @@ jobs:
           a = pathlib.Path("prototypes/task_work_inject/build/kernelsu/webroot/app.js")
           s = a.read_text()
           old = '''      if (/ksu_preinit.*\\[tr1inj_proto\\]/i.test(l)) {
-              if (/retrying with kernel-required vermagic/i.test(l)) return false;
-              return /loader:|exited with [1-9]|timed out|timeout|failed|error|abort|killed by signal/i.test(l);
-          }'''
+                  if (/retrying with kernel-required vermagic/i.test(l)) return false;
+                  return /loader:|exited with [1-9]|timed out|timeout|failed|error|abort|killed by signal/i.test(l);
+                }'''
           new = '''      if (/ksu_preinit.*\\[tr1inj_proto\\]/i.test(l)) {
-              if (/retrying with kernel-required vermagic/i.test(l)) return false;
-              if (/loader:\\s*module_layout CRC set to 0x[0-9a-f]+ from device module/i.test(l)) return false;
-              return /loader:|exited with [1-9]|timed out|timeout|failed|error|abort|killed by signal/i.test(l);
-          }'''
+                  if (/retrying with kernel-required vermagic/i.test(l)) return false;
+                  if (/loader:\\s*module_layout CRC set to 0x[0-9a-f]+ from device module/i.test(l)) return false;
+                  return /loader:|exited with [1-9]|timed out|timeout|failed|error|abort|killed by signal/i.test(l);
+                }'''
           s = rep(s, old, new)
           old = '''      detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected +
-              "; lkmloader module_layout kontrolünü atlar, yükleme yine denenir",'''
+                  "; lkmloader module_layout kontrolünü atlar, yükleme yine denenir",'''
           new = '''      detail: "cihazdaki stok .ko module_layout=" + deviceLayout + ", ZIP'teki .ko=" + expected +
-              "; lkmloader cihazdaki CRC'yi module kayıtlarına yazıp yükler",'''
+                  "; lkmloader cihazdaki CRC'yi module kayıtlarına yazıp yükler",'''
           s = rep(s, old, new)
           a.write_text(s)
           r = pathlib.Path("prototypes/task_work_inject/build/kernelsu/README.md.in")
