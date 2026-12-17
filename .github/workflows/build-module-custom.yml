@@ -245,6 +245,12 @@ jobs:
           name: tr1inj-device-bin
           path: dist/bin
 
+      - name: Download Zygisk companion stub
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj-zygisk-stub
+          path: dist/zygisk
+
       - name: Package KernelSU ZIP
         run: |
           set -euo pipefail
@@ -259,9 +265,10 @@ jobs:
             --build-type "$MODULE_TYPE" \
             --kernel-config dist/ko/kernel.config \
             --lkmloader dist/bin/lkmloader \
+            --zygisk-so dist/zygisk/arm64-v8a.so \
             --bin "tr1inj_runner=dist/bin/tr1inj_runner" \
             --bin "tr1inj_check=dist/bin/tr1inj_check" \
-            --description "Experimental tr1inj kernel-module prototype for ${CUSTOM_REPO}@${CUSTOM_REF} (not a Zygisk module)." \
+            --description "Experimental tr1inj kernel-module prototype for ${CUSTOM_REPO}@${CUSTOM_REF} with an inert Zygisk API v5 module." \
             --out "dist/tr1inj_proto-ksu-custom-${short_sha}.zip"
 
       - name: Upload KernelSU ZIP

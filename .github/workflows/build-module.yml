@@ -60,6 +60,20 @@ jobs:
       - name: Build lkmloader for preinit
         run: bash prototypes/task_work_inject/build/build-lkmloader.sh --out dist/bin
 
+      - name: Install Android Rust target
+        run: rustup target add aarch64-linux-android
+
+      - name: Build Zygisk companion stub
+        run: bash prototypes/task_work_inject/build/build-zygisk.sh --out dist/zygisk --ndk "$ANDROID_NDK_HOME"
+
+      - name: Upload Zygisk companion stub
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr1inj-zygisk-stub
+          path: dist/zygisk/arm64-v8a.so
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload verifier
         uses: actions/upload-artifact@v4
         with:
@@ -181,6 +195,12 @@ jobs:
           name: tr1inj-device-bin
           path: dist/bin
 
+      - name: Download Zygisk companion stub
+        uses: actions/download-artifact@v4
+        with:
+          name: tr1inj-zygisk-stub
+          path: dist/zygisk
+
       - name: Package KernelSU ZIP
         run: |
           set -euo pipefail
@@ -198,6 +218,7 @@ jobs:
             --module-layout "$layout" \
             --build-type prod \
             --lkmloader dist/bin/lkmloader \
+            --zygisk-so dist/zygisk/arm64-v8a.so \
             "${cfg_args[@]}" \
             --bin "tr1inj_runner=dist/bin/tr1inj_runner" \
             --bin "tr1inj_check=dist/bin/tr1inj_check" \
