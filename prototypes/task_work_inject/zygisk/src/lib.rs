@@ -10,6 +10,7 @@
 //! symbols and does not change the preinit/lkmloader path.
 
 mod companion;
+mod log;
 mod procfs;
 mod protocol;
 mod target;
@@ -162,6 +163,8 @@ unsafe fn register_with(table: *mut ApiTable, env: *mut c_void) -> bool {
         if let Ok(mut guard) = API_HANDLES.lock() {
             *guard = Some(handles);
         }
+    } else {
+        log::warn("module register failed");
     }
     registered
 }
@@ -184,6 +187,9 @@ pub unsafe extern "C" fn zygisk_module_entry(api: *mut ApiTable, env: *mut c_voi
 /// `client` must be a socket fd owned by Zygisk, or a negative value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zygisk_companion_entry(client: c_int) {
+    if client >= 0 {
+        log::info("companion entry started");
+    }
     unsafe { companion::run_companion(client) };
 }
 
@@ -233,16 +239,22 @@ unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, args: *mut c_void)
     }
     let args = unsafe { &*args };
     let Some(handles) = current_handles() else {
+        log::warn("pre_app_specialize: no api handles");
         return;
     };
     let Some(process_name) = (unsafe { jni_string(handles.env, args.nice_name) }) else {
+        log::warn("pre_app_specialize: process name unavailable");
         return;
     };
     let Some(get_module_dir) = handles.get_module_dir else {
+        log::warn("pre_app_specialize: get_module_dir api missing");
         return;
     };
     let dir_fd = unsafe { get_module_dir(handles.impl_) };
     if dir_fd < 0 {
+        log::warn(&format!(
+            "pre_app_specialize: get_module_dir failed fd={dir_fd} process={process_name}"
+        ));
         return;
     }
     let config = target::read_target_config(dir_fd);
@@ -256,10 +268,16 @@ unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, args: *mut c_void)
         return;
     }
     let Some(connect_companion) = handles.connect_companion else {
+        log::warn(&format!(
+            "target match process={process_name} but connect_companion api missing"
+        ));
         return;
     };
     let socket_fd = unsafe { connect_companion(handles.impl_) };
     if socket_fd < 0 {
+        log::warn(&format!(
+            "target match process={process_name}: connect_companion failed fd={socket_fd}"
+        ));
         return;
     }
     let exempted = handles
@@ -267,6 +285,9 @@ unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, args: *mut c_void)
         .map(|exempt_fd| unsafe { exempt_fd(socket_fd) })
         .unwrap_or(false);
     if !exempted {
+        log::warn(&format!(
+            "target match process={process_name}: exempt_fd failed fd={socket_fd}"
+        ));
         unsafe {
             close(socket_fd);
         }
@@ -276,10 +297,15 @@ unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, args: *mut c_void)
         .compare_exchange(-1, socket_fd, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
+        log::warn("target match: pending companion fd already set");
         unsafe {
             close(socket_fd);
         }
+        return;
     }
+    log::info(&format!(
+        "target match process={process_name}: companion fd={socket_fd} exempted"
+    ));
 }
 
 unsafe extern "C" fn post_app_specialize(_module: *mut c_void, _args: *const c_void) {
@@ -291,12 +317,18 @@ unsafe extern "C" fn post_app_specialize(_module: *mut c_void, _args: *const c_v
     let pid = unsafe { getpid() };
     let uid = unsafe { geteuid() };
     if pid <= 1 || uid < procfs::PROTO_HIDE_MIN_UID {
+        log::warn(&format!(
+            "post_app_specialize: skipped pid={pid} uid={uid}"
+        ));
         return;
     }
     let Some(start_time) = std::fs::read_to_string("/proc/self/stat")
         .ok()
         .and_then(|text| procfs::parse_start_time(&text))
     else {
+        log::warn(&format!(
+            "post_app_specialize: start_time unavailable pid={pid} uid={uid}"
+        ));
         return;
     };
     let marker_addr = &MARKER as *const AtomicU64 as u64;
@@ -308,17 +340,38 @@ unsafe extern "C" fn post_app_specialize(_module: *mut c_void, _args: *const c_v
         inject_magic: INJECT_MAGIC,
         flags: 0,
     };
-    if stream.write_all(&request.encode()).is_err() {
+    if let Err(err) = stream.write_all(&request.encode()) {
+        log::warn(&format!(
+            "post_app_specialize: request write failed pid={pid} err={err}"
+        ));
         return;
     }
     let mut response_buf = [0u8; RESPONSE_LEN];
-    if stream.read_exact(&mut response_buf).is_err() {
+    if let Err(err) = stream.read_exact(&mut response_buf) {
+        log::warn(&format!(
+            "post_app_specialize: response read failed pid={pid} err={err}"
+        ));
         return;
     }
-    if let Ok(response) = CompanionResponse::decode(&response_buf)
-        && response.status == protocol::STATUS_OK
-    {
-        let _ = MARKER.load(Ordering::SeqCst);
+    match CompanionResponse::decode(&response_buf) {
+        Ok(response) if response.status == protocol::STATUS_OK => {
+            let _ = MARKER.load(Ordering::SeqCst);
+            log::info(&format!(
+                "companion ok pid={pid} uid={uid} addr=0x{:x}",
+                response.injected_addr
+            ));
+        }
+        Ok(response) => {
+            log::warn(&format!(
+                "companion failed pid={pid} uid={uid} status={} errno={}",
+                response.status, response.errno
+            ));
+        }
+        Err(err) => {
+            log::warn(&format!(
+                "companion response decode failed pid={pid} err={err}"
+            ));
+        }
     }
 }
 

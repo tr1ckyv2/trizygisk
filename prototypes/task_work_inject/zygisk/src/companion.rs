@@ -4,6 +4,7 @@
 //! marker mapping, then forwards one `PROTO_IOC_INJECT` ioctl to
 //! `/dev/tr1inj`.
 
+use crate::log;
 use crate::procfs::{
     PROTO_HIDE_MIN_UID, parse_effective_uid, parse_start_time, writable_range_contains,
 };
@@ -88,7 +89,8 @@ fn handle_client(mut stream: UnixStream) {
     }
     let req = match CompanionRequest::decode(&buf) {
         Ok(req) => req,
-        Err(_) => {
+        Err(err) => {
+            log::warn(&format!("companion bad request: {err}"));
             send_response(
                 &mut stream,
                 CompanionResponse {
@@ -100,7 +102,11 @@ fn handle_client(mut stream: UnixStream) {
             return;
         }
     };
-    if validate_fields(&req).is_err() {
+    if let Err(reject) = validate_fields(&req) {
+        log::warn(&format!(
+            "companion rejected pid={} uid={} reason={reject:?}",
+            req.pid, req.uid
+        ));
         send_response(
             &mut stream,
             CompanionResponse {
@@ -113,7 +119,12 @@ fn handle_client(mut stream: UnixStream) {
     }
 
     let pid = req.pid;
+    log::info(&format!(
+        "companion request pid={pid} uid={} start_time={} marker=0x{:x}",
+        req.uid, req.start_time, req.marker_addr
+    ));
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        log::warn(&format!("companion rejected pid={pid} reason=ReadStat"));
         send_response(
             &mut stream,
             CompanionResponse {
@@ -130,7 +141,10 @@ fn handle_client(mut stream: UnixStream) {
         (Some(status), Some(maps)) => validate_identity(&req, &stat, status, maps),
         _ => Err(Reject::Fields),
     };
-    if validated.is_err() {
+    if let Err(reject) = validated {
+        log::warn(&format!(
+            "companion rejected pid={pid} reason={reject:?}"
+        ));
         send_response(
             &mut stream,
             CompanionResponse {
@@ -144,6 +158,9 @@ fn handle_client(mut stream: UnixStream) {
 
     let Ok(device) = File::open(DEVICE_PATH) else {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        log::warn(&format!(
+            "companion device open failed pid={pid} errno={errno}"
+        ));
         send_response(
             &mut stream,
             CompanionResponse {
@@ -170,6 +187,10 @@ fn handle_client(mut stream: UnixStream) {
         )
     };
     if rc == 0 {
+        log::info(&format!(
+            "companion ioctl ok pid={pid} addr=0x{:x}",
+            inject.addr
+        ));
         send_response(
             &mut stream,
             CompanionResponse {
@@ -180,6 +201,9 @@ fn handle_client(mut stream: UnixStream) {
         );
     } else {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        log::warn(&format!(
+            "companion ioctl failed pid={pid} errno={errno}"
+        ));
         send_response(
             &mut stream,
             CompanionResponse {
