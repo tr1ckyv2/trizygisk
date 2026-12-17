@@ -110,6 +110,13 @@ yükleme yolunu / hataları gösterir:
   karşılaştırması (varsa); derleme ağacı ile cihaz arasındaki bilinen
   `CONFIG_TRIM_UNUSED_KSYMS` ve `CONFIG_MODULE_SIG_PROTECT_LIST` farkları
   `lkmloader` kapsamında engel değildir ve UYARI olarak gösterilir,
+- Zygisk teşhisi: `zygisk/arm64-v8a.so` varlığı ve SHA-256'sı (dosya kontrolü
+  adımıyla aynı sonuç yeniden kullanılır), `zygisk/target.conf` yok/var bilgisi
+  ve hedef süreç adları (dosya yoksa Zygisk etkisiz), `zygisk/hook.conf`
+  yok/var bilgisi ve son `tr1inj_zygisk` logcat satırları (en fazla 20 satır;
+  logcat yoksa veya satır yoksa açıkça yazar). Rapor başlığında
+  `zygisk_target_conf=absent|present` ve `zygisk_hook_conf=absent|present`
+  alanları bulunur,
 - cihazdaki stok bir `.ko` dosyasından gerçek `module_layout` CRC'si (varsa;
   farklıysa uyarı verir, çünkü `lkmloader` bu CRC'yi module kayıtlarına
   yazarak yükler),

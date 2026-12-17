@@ -70,6 +70,12 @@ unzip -p "$TMP/tr1inj.zip" webroot/style.css > "$TMP/style.css"
     || fail "webroot contains an external URL"
 pass "webroot files are present and have no external URLs"
 
+grep -q 'zygisk_target_conf=' "$TMP/app.js" || fail "app.js lacks zygisk_target_conf report field"
+grep -q 'zygisk_hook_conf=' "$TMP/app.js" || fail "app.js lacks zygisk_hook_conf report field"
+grep -q 'tr1inj_zygisk' "$TMP/app.js" || fail "app.js lacks tr1inj_zygisk logcat filter"
+grep -q 'stepZygisk' "$TMP/app.js" || fail "app.js lacks stepZygisk"
+pass "app.js includes Zygisk diagnostics and report fields"
+
 unzip -p "$TMP/tr1inj.zip" webroot/meta.js > "$TMP/meta.js"
 grep -q '"version": "'"$SHA"'"' "$TMP/meta.js" || fail "meta.js lacks version"
 grep -q '"release": "'"$RELEASE"'"' "$TMP/meta.js" || fail "meta.js lacks release"

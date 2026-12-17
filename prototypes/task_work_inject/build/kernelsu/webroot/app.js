@@ -338,6 +338,8 @@
     lines.push("zygisk_path=" + zygiskPath());
     lines.push("zygisk_sha256=" + (zygiskSha() || "?"));
     lines.push("zygisk_size=" + (META.zygisk && META.zygisk.size ? META.zygisk.size : "?"));
+    lines.push("zygisk_target_conf=" + (ctx.zygiskTargetConf || "?"));
+    lines.push("zygisk_hook_conf=" + (ctx.zygiskHookConf || "?"));
     lines.push("kernel_release=" + (ctx.release || "?"));
     lines.push("expected_release=" + (expectedReleases().join(",") || "?"));
     lines.push("kernel_source=" + (META.kernelSource || "?"));
@@ -543,6 +545,9 @@
     if (hashes[zPath] && expectedZygiskSha && hashes[zPath] !== expectedZygiskSha) {
       hashBad.push(zPath + ": beklenen " + expectedZygiskSha.slice(0, 12) + "…, cihaz " + hashes[zPath].slice(0, 12) + "…");
     }
+    ctx.zygiskPresent = missing.indexOf(zPath) === -1;
+    ctx.zygiskActualSha = hashes[zPath] || "";
+    ctx.zygiskHashOk = !!(hashes[zPath] && expectedZygiskSha && hashes[zPath] === expectedZygiskSha);
     var output = r.out;
     if (coreMissing.length || hashBad.length) {
       return {
@@ -567,6 +572,68 @@
         "…, zygisk: " + String(hashes[zPath] || "?").slice(0, 12) + "…)",
       output: output
     };
+  }
+
+  function parseZygiskNames(text) {
+    return text.split("\n").map(function (line) { return line.trim(); })
+      .filter(function (line) { return line && line.charAt(0) !== "#"; });
+  }
+
+  async function stepZygisk() {
+    var zPath = zygiskPath();
+    var targetRel = "zygisk/target.conf";
+    var hookRel = "zygisk/hook.conf";
+    var cmd = "MODDIR=" + sq(moduleDir) + "\n" +
+      "echo '=== target ==='\n" +
+      "if [ -f \"$MODDIR/" + targetRel + "\" ]; then echo 'PRESENT'; sed -n '1,40p' \"$MODDIR/" + targetRel + "\" 2>&1; else echo 'ABSENT'; fi\n" +
+      "echo '=== hook ==='\n" +
+      "if [ -f \"$MODDIR/" + hookRel + "\" ]; then echo 'PRESENT'; sed -n '1,20p' \"$MODDIR/" + hookRel + "\" 2>&1; else echo 'ABSENT'; fi\n" +
+      "echo '=== logcat ==='\n" +
+      "if command -v logcat >/dev/null 2>&1; then\n" +
+      "  LOG=$(logcat -d -t 200 2>/dev/null | grep 'tr1inj_zygisk' | tail -n 20)\n" +
+      "  if [ -n \"$LOG\" ]; then echo 'LOGCAT=ok'; printf '%s\\n' \"$LOG\"; else echo 'LOGCAT=empty'; fi\n" +
+      "else echo 'LOGCAT=unavailable'; fi";
+    var r = await execCapture(cmd);
+    var targetBlock = getSection(r.out, "target");
+    var hookBlock = getSection(r.out, "hook");
+    var logBlock = getSection(r.out, "logcat");
+    var targetPresent = targetBlock.split("\n")[0].trim() === "PRESENT";
+    var hookPresent = hookBlock.split("\n")[0].trim() === "PRESENT";
+    var targets = targetPresent ? parseZygiskNames(targetBlock.split("\n").slice(1).join("\n")) : [];
+    var logStateMatch = logBlock.match(/^LOGCAT=(\w+)$/m);
+    var logState = logStateMatch ? logStateMatch[1] : "unavailable";
+    var logLines = logBlock.split("\n").filter(function (line) {
+      return line.indexOf("tr1inj_zygisk") !== -1;
+    });
+    ctx.zygiskTargetConf = targetPresent ? "present" : "absent";
+    ctx.zygiskHookConf = hookPresent ? "present" : "absent";
+
+    var parts = [];
+    if (!ctx.zygiskPresent) {
+      parts.push(zPath + " yok (dosya kontrolü module_files adımında)");
+    } else if (!ctx.zygiskHashOk) {
+      parts.push(zPath + " SHA-256 eşleşmiyor (module_files adımına bakın)");
+    } else {
+      parts.push(zPath + " SHA-256 eşleşiyor (" + ctx.zygiskActualSha.slice(0, 12) + "…)");
+    }
+    if (!targetPresent) {
+      parts.push("target.conf yok: Zygisk etkisiz");
+    } else if (!targets.length) {
+      parts.push("target.conf var ama hedef yok: Zygisk etkisiz");
+    } else {
+      parts.push("target.conf hedefleri: " + targets.join(", "));
+    }
+    parts.push(hookPresent ? "hook.conf var" : "hook.conf yok");
+    if (logState === "unavailable") {
+      parts.push("logcat kullanılamıyor");
+    } else if (logState === "empty") {
+      parts.push("son tr1inj_zygisk logu yok");
+    } else {
+      parts.push("son tr1inj_zygisk logu: " + logLines.length + " satır");
+    }
+    var status = "info";
+    if (targetPresent && targets.length && logState === "unavailable") status = "warn";
+    return { status: status, detail: parts.join("; "), output: r.out };
   }
 
   async function stepPreinit() {
@@ -908,6 +975,7 @@
     await runStep("release", "Çekirdek release karşılaştırması", stepRelease);
     await runStep("module_loaded", "Modül yüklü mü? (/proc/modules, /dev/tr1inj, lsmod)", stepModuleLoaded);
     await runStep("module_files", "Modül dosyaları, lkmloader, webroot ve SHA-256", stepModuleFiles);
+    await runStep("zygisk", "Zygisk teşhisi (target.conf, hook.conf, logcat)", stepZygisk);
     await runStep("preinit", "preinit.conf ve lkmloader yükleme yolu", stepPreinit);
     await runStep("dmesg", "dmesg: tr1inj_proto, lkmloader ve yükleme hataları", stepDmesg);
     await runStep("config", "Çekirdek config karşılaştırması (/proc/config.gz)", stepConfig);
