@@ -43,5 +43,6 @@ MIT. See `LICENSE`.
 Vendored from [Rouyashiki/lkmloader](https://github.com/Rouyashiki/lkmloader).
 The build files and `LICENSE` are unmodified upstream copies. `src/loader.cpp`
 has one local addition: it reads the `module_layout` CRC from a stock device
-`.ko` file and writes it into the target module's `__versions` section before
+`.ko` file and writes it into the target module's `__versions` entry and its
+extended modversions entry (`__version_ext_crcs` / `__version_ext_names`) before
 loading. Copyright (c) 2026 Anatdx.

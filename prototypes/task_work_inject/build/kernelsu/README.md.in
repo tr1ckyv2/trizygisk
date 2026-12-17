@@ -136,8 +136,9 @@ exec? -t 15000 bin/lkmloader kmod/tr1inj_proto.ko
      tarafından uygulanmaz (KptrGuard bu sırada `kptr_restrict` değerini geçici
      olarak değiştirir ve geri yükler).
   3. `module_layout` CRC'sini cihazdaki ilk stok `.ko` dosyasının `__versions`
-     bölümünden okur ve modülün `__versions` kaydına yazar; böylece çekirdeğin
-     `module_layout` CRC denetimi geçilir.
+     bölümünden okur ve modülün `__versions` kaydına ayrıca genişletilmiş
+     modversions kaydına (`__version_ext_crcs` / `__version_ext_names`) yazar;
+     böylece çekirdeğin `module_layout` CRC denetimi geçilir.
   4. Görüntüyü mühürlü bir `memfd` üzerinden `finit_module` ile yükler;
      `finit_module` kullanılamazsa veya izin vermezse `init_module`e düşer.
   5. Çekirdek `ENOEXEC` döndürürse `/dev/kmsg` içindeki yeni kayıtlarda kesin

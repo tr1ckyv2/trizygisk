@@ -574,8 +574,9 @@ constexpr std::size_t kModuleVersionNameSize = 56;
 constexpr std::string_view kModuleLayoutName = "module_layout";
 
 template <typename Ehdr, typename Shdr>
-bool find_versions_section(const std::uint8_t* data, std::size_t total,
-                           std::size_t& offset, std::size_t& size) {
+bool find_named_section(const std::uint8_t* data, std::size_t total,
+                        std::string_view target, std::size_t& offset,
+                        std::size_t& size) {
     if (total < sizeof(Ehdr))
         return false;
     Ehdr header{};
@@ -613,7 +614,7 @@ bool find_versions_section(const std::uint8_t* data, std::size_t total,
             reinterpret_cast<const char*>(data + strings_offset + name_offset);
         if (std::memchr(name, '\0', strings_size - name_offset) == nullptr)
             continue;
-        if (std::string_view(name) != "__versions")
+        if (std::string_view(name) != target)
             continue;
         if (!to_size(section.sh_offset, offset) ||
             !to_size(section.sh_size, size) ||
@@ -622,6 +623,13 @@ bool find_versions_section(const std::uint8_t* data, std::size_t total,
         return true;
     }
     return false;
+}
+
+template <typename Ehdr, typename Shdr>
+bool find_versions_section(const std::uint8_t* data, std::size_t total,
+                           std::size_t& offset, std::size_t& size) {
+    return find_named_section<Ehdr, Shdr>(data, total, "__versions", offset,
+                                          size);
 }
 
 template <typename Ehdr, typename Shdr, typename Crc>
@@ -738,15 +746,59 @@ bool find_device_module_layout_crc(std::uint32_t& result) {
     return false;
 }
 
+template <typename Ehdr, typename Shdr>
+bool patch_extended_module_layout_crc(std::vector<std::uint8_t>& image,
+                                      std::uint32_t crc) {
+    std::size_t crc_offset = 0;
+    std::size_t crc_size = 0;
+    std::size_t name_offset = 0;
+    std::size_t name_size = 0;
+    if (!find_named_section<Ehdr, Shdr>(image.data(), image.size(),
+                                        "__version_ext_crcs", crc_offset,
+                                        crc_size) ||
+        !find_named_section<Ehdr, Shdr>(image.data(), image.size(),
+                                        "__version_ext_names", name_offset,
+                                        name_size))
+        return false;
+    const std::size_t names_end = name_offset + name_size;
+    std::size_t position = name_offset;
+    std::size_t index = 0;
+    while (position < names_end) {
+        const char* name =
+            reinterpret_cast<const char*>(image.data() + position);
+        const void* terminator =
+            std::memchr(name, '\0', names_end - position);
+        if (terminator == nullptr)
+            return false;
+        const std::size_t length = static_cast<std::size_t>(
+            static_cast<const char*>(terminator) - name);
+        if (std::string_view(name, length) == kModuleLayoutName) {
+            const std::size_t crc_entry = index * sizeof(std::uint32_t);
+            if (crc_entry > crc_size ||
+                crc_size - crc_entry < sizeof(std::uint32_t))
+                return false;
+            std::memcpy(image.data() + crc_offset + crc_entry, &crc,
+                        sizeof(crc));
+            return true;
+        }
+        ++index;
+        position += length + 1;
+    }
+    return false;
+}
+
 template <typename Ehdr, typename Shdr, typename Crc>
 bool patch_module_layout_crc(std::vector<std::uint8_t>& image, Crc crc) {
+    bool patched = patch_extended_module_layout_crc<Ehdr, Shdr>(
+        image, static_cast<std::uint32_t>(crc));
     std::size_t entry_offset = 0;
     Crc existing = 0;
-    if (!find_module_layout_version<Ehdr, Shdr, Crc>(
-            image.data(), image.size(), entry_offset, existing))
-        return false;
-    std::memcpy(image.data() + entry_offset, &crc, sizeof(crc));
-    return true;
+    if (find_module_layout_version<Ehdr, Shdr, Crc>(
+            image.data(), image.size(), entry_offset, existing)) {
+        std::memcpy(image.data() + entry_offset, &crc, sizeof(crc));
+        patched = true;
+    }
+    return patched;
 }
 
 } // namespace
