@@ -32,15 +32,20 @@ printf '#!/bin/sh\necho fake-runner\n' > "$TMP/fake-runner"
 chmod 0755 "$TMP/fake-runner"
 printf 'fake-lkmloader-binary-bytes' > "$TMP/fake-lkmloader"
 chmod 0755 "$TMP/fake-lkmloader"
+printf 'fake-zygisk-arm64-so-bytes' > "$TMP/fake-zygisk.so"
+chmod 0644 "$TMP/fake-zygisk.so"
 KO_SHA="$(sha256sum "$TMP/ko/$KMI/tr1inj_proto.ko" | awk '{print $1}')"
 LOADER_SHA="$(sha256sum "$TMP/fake-lkmloader" | awk '{print $1}')"
 LOADER_SIZE="$(wc -c < "$TMP/fake-lkmloader" | tr -d ' ')"
+ZYGISK_SHA="$(sha256sum "$TMP/fake-zygisk.so" | awk '{print $1}')"
+ZYGISK_SIZE="$(wc -c < "$TMP/fake-zygisk.so" | tr -d ' ')"
 
 "$SCRIPT" \
     --version "$SHA" \
     --ko "$KMI=$TMP/ko/$KMI/tr1inj_proto.ko" \
     --release "$KMI=$RELEASE" \
     --lkmloader "$TMP/fake-lkmloader" \
+    --zygisk-so "$TMP/fake-zygisk.so" \
     --kernel-config "$TMP/kernel.config" \
     --bin "tr1inj_runner=$TMP/fake-runner" \
     --out "$TMP/tr1inj.zip"
@@ -48,7 +53,7 @@ LOADER_SIZE="$(wc -c < "$TMP/fake-lkmloader" | tr -d ' ')"
 [[ -f "$TMP/tr1inj.zip" ]] || fail "zip was not created"
 
 mapfile -t entries < <(unzip -Z1 "$TMP/tr1inj.zip" | sort)
-expected=$'LICENSE.lkmloader\nREADME.md\ncustomize.sh\nko/android16-6.12/tr1inj_proto.ko\nmodule.prop\npreinit/bin/lkmloader\npreinit/preinit.conf\nwebroot/app.js\nwebroot/bin/tr1inj_runner\nwebroot/index.html\nwebroot/meta.js\nwebroot/style.css'
+expected=$'LICENSE.lkmloader\nREADME.md\ncustomize.sh\nko/android16-6.12/tr1inj_proto.ko\nmodule.prop\npreinit/bin/lkmloader\npreinit/preinit.conf\nwebroot/app.js\nwebroot/bin/tr1inj_runner\nwebroot/index.html\nwebroot/meta.js\nwebroot/style.css\nzygisk/arm64-v8a.so'
 [[ "${entries[*]}" == "$(echo "$expected" | tr '\n' ' ' | sed 's/ $//')" ]] \
     || fail "unexpected zip entries: ${entries[*]}"
 pass "zip has expected entries (including webroot and bin)"
@@ -74,6 +79,8 @@ grep -q '"CONFIG_LIVEPATCH": "n"' "$TMP/meta.js" || fail "meta.js lacks CONFIG_L
 grep -q '"loadMethod": "lkmloader"' "$TMP/meta.js" || fail "meta.js lacks loadMethod"
 grep -qF '"path": "preinit/bin/lkmloader", "sha256": "'"$LOADER_SHA"'", "size": '"$LOADER_SIZE" "$TMP/meta.js" \
     || fail "meta.js lacks lkmloader path/sha256/size"
+grep -qF '"path": "zygisk/arm64-v8a.so", "sha256": "'"$ZYGISK_SHA"'", "size": '"$ZYGISK_SIZE" "$TMP/meta.js" \
+    || fail "meta.js lacks zygisk path/sha256/size"
 ! grep -q 'CONFIG_UNRELATED' "$TMP/meta.js" || fail "meta.js leaks unrelated config keys"
 ! grep -q '@[A-Z_]*@' "$TMP/meta.js" || fail "meta.js has an unreplaced placeholder"
 pass "meta.js embeds version, release, sha256, and selected config"
@@ -84,13 +91,16 @@ grep -qx "version=$SHA" "$TMP/module.prop" || fail "bad module version"
 grep -q '^name=.\+' "$TMP/module.prop" || fail "missing module name"
 grep -q '^author=.\+' "$TMP/module.prop" || fail "missing module author"
 grep -q '^description=.\+' "$TMP/module.prop" || fail "missing description"
+grep -qx 'description=Experimental tr1inj kernel-module prototype for stock GKI with an inert Zygisk API v5 module.' \
+    "$TMP/module.prop" || fail "default module.prop description mismatch"
 pass "module.prop has required fields"
 
 unzip -p "$TMP/tr1inj.zip" README.md > "$TMP/README.md"
 grep -q "$SHA" "$TMP/README.md" || fail "README lacks version"
 grep -q "$RELEASE" "$TMP/README.md" || fail "README lacks release"
 grep -q "$KMI" "$TMP/README.md" || fail "README lacks KMI"
-grep -q 'Zygisk' "$TMP/README.md" || fail "README lacks non-Zygisk note"
+grep -q 'Zygisk' "$TMP/README.md" || fail "README lacks Zygisk note"
+grep -q 'zygisk/arm64-v8a.so' "$TMP/README.md" || fail "README lacks zygisk file note"
 grep -q 'tetikleyici' "$TMP/README.md" || fail "README lacks trigger note"
 grep -q 'imzasız' "$TMP/README.md" || fail "README lacks unsigned note"
 grep -q 'lkmloader' "$TMP/README.md" || fail "README lacks lkmloader note"
@@ -116,6 +126,12 @@ cmp "$TMP/fake-lkmloader" "$TMP/loader-check" || fail "preinit/bin/lkmloader dif
 [[ "$(zipinfo -l "$TMP/tr1inj.zip" preinit/bin/lkmloader | awk '{print $1}')" == "-rwxr-xr-x" ]] \
     || fail "preinit/bin/lkmloader is not executable in zip"
 pass "preinit.conf and lkmloader are packaged for preinit"
+
+unzip -p "$TMP/tr1inj.zip" zygisk/arm64-v8a.so > "$TMP/zygisk-check"
+cmp "$TMP/fake-zygisk.so" "$TMP/zygisk-check" || fail "zygisk/arm64-v8a.so differs from input"
+[[ "$(zipinfo -l "$TMP/tr1inj.zip" zygisk/arm64-v8a.so | awk '{print $1}')" == "-rw-r--r--" ]] \
+    || fail "zygisk/arm64-v8a.so has unexpected mode in zip"
+pass "zygisk/arm64-v8a.so is packaged read-only"
 
 mkdir -p "$TMP/module" "$TMP/fakebin"
 unzip -q "$TMP/tr1inj.zip" -d "$TMP/module"
@@ -143,6 +159,9 @@ cmp "$TMP/ko/$KMI/tr1inj_proto.ko" "$TMP/module/preinit/kmod/tr1inj_proto.ko" \
     || fail "webroot/bin/tr1inj_runner is not executable after install"
 [[ -x "$TMP/module/preinit/bin/lkmloader" ]] \
     || fail "preinit/bin/lkmloader is not executable after install"
+cmp "$TMP/fake-zygisk.so" "$TMP/module/zygisk/arm64-v8a.so" \
+    || fail "customize.sh did not keep zygisk/arm64-v8a.so"
+grep -q 'Zygisk API v5' "$TMP/install.log" || fail "customize.sh did not mention Zygisk module"
 cmp "$TMP/fake-lkmloader" "$TMP/module/preinit/bin/lkmloader" \
     || fail "customize.sh modified preinit/bin/lkmloader"
 grep -q 'lkmloader' "$TMP/install.log" || fail "customize.sh did not mention lkmloader"
@@ -194,7 +213,8 @@ CUSTOM_RELEASE="6.12.97-android16-7-g49288a0ab172-dirty-4k"
     --kernel-commit "$CUSTOM_COMMIT" \
     --module-layout "0x63e1ce9f" \
     --lkmloader "$TMP/fake-lkmloader" \
-    --description "Experimental prototype for custom kernel (not a Zygisk module)." \
+    --zygisk-so "$TMP/fake-zygisk.so" \
+    --description "Experimental prototype for custom kernel with an inert Zygisk module." \
     --out "$TMP/tr1inj-custom.zip"
 
 unzip -p "$TMP/tr1inj-custom.zip" README.md > "$TMP/README-custom.md"
@@ -209,8 +229,11 @@ grep -qF '"kernelCommit": "'"$CUSTOM_COMMIT"'"' "$TMP/meta-custom.js" || fail "c
 grep -qF '"moduleLayout": "0x63e1ce9f"' "$TMP/meta-custom.js" || fail "custom meta.js lacks module_layout"
 grep -qF '"release": "'"$CUSTOM_RELEASE"'"' "$TMP/meta-custom.js" || fail "custom meta.js lacks release"
 unzip -p "$TMP/tr1inj-custom.zip" module.prop > "$TMP/module-custom.prop"
-grep -qx 'description=Experimental prototype for custom kernel (not a Zygisk module).' \
+grep -qx 'description=Experimental prototype for custom kernel with an inert Zygisk module.' \
     "$TMP/module-custom.prop" || fail "custom module.prop description mismatch"
+unzip -p "$TMP/tr1inj-custom.zip" zygisk/arm64-v8a.so > "$TMP/zygisk-custom-check"
+cmp "$TMP/fake-zygisk.so" "$TMP/zygisk-custom-check" \
+    || fail "custom zip zygisk/arm64-v8a.so differs from input"
 unzip -p "$TMP/tr1inj-custom.zip" customize.sh > "$TMP/customize-custom.sh"
 grep -qF "$CUSTOM_RELEASE" "$TMP/customize-custom.sh" || fail "custom customize.sh lacks exact release"
 ! grep -q '6.12\.\*' "$TMP/customize-custom.sh" || fail "custom customize.sh still uses a KMI glob"
@@ -237,6 +260,8 @@ cmp "$TMP/ko/$KMI/tr1inj_proto.ko" "$TMP/module-custom/preinit/kmod/tr1inj_proto
     || fail "custom customize.sh did not copy the module for preinit"
 [[ -x "$TMP/module-custom/preinit/bin/lkmloader" ]] \
     || fail "custom customize.sh did not make preinit/bin/lkmloader executable"
+cmp "$TMP/fake-zygisk.so" "$TMP/module-custom/zygisk/arm64-v8a.so" \
+    || fail "custom customize.sh did not keep zygisk/arm64-v8a.so"
 pass "customize.sh accepts the exact custom release"
 
 if "$SCRIPT" --version "$SHA" --out "$TMP/noko.zip" >/dev/null 2>&1; then
@@ -248,6 +273,14 @@ if "$SCRIPT" \
     --release "$KMI=$RELEASE" \
     --out "$TMP/noloader.zip" >/dev/null 2>&1; then
     fail "packaging without --lkmloader unexpectedly succeeded"
+fi
+if "$SCRIPT" \
+    --version "$SHA" \
+    --ko "$KMI=$TMP/ko/$KMI/tr1inj_proto.ko" \
+    --release "$KMI=$RELEASE" \
+    --lkmloader "$TMP/fake-lkmloader" \
+    --out "$TMP/nozygisk.zip" >/dev/null 2>&1; then
+    fail "packaging without --zygisk-so unexpectedly succeeded"
 fi
 if "$SCRIPT" \
     --version "$SHA" \

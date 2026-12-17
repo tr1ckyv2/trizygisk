@@ -206,6 +206,16 @@
       META.lkmloader.sha256.toLowerCase() : "";
   }
 
+  function zygiskPath() {
+    return META.zygisk && typeof META.zygisk.path === "string" &&
+      META.zygisk.path ? META.zygisk.path : "zygisk/arm64-v8a.so";
+  }
+
+  function zygiskSha() {
+    return META.zygisk && typeof META.zygisk.sha256 === "string" ?
+      META.zygisk.sha256.toLowerCase() : "";
+  }
+
   function renderMeta() {
     $("version-badge").textContent = "v" + (META.version || "?");
     $("m-loader").textContent = (META.loadMethod || "lkmloader") + " (" + loaderPath() + ")";
@@ -325,6 +335,9 @@
     lines.push("lkmloader_path=" + loaderPath());
     lines.push("lkmloader_sha256=" + (loaderSha() || "?"));
     lines.push("lkmloader_size=" + (META.lkmloader && META.lkmloader.size ? META.lkmloader.size : "?"));
+    lines.push("zygisk_path=" + zygiskPath());
+    lines.push("zygisk_sha256=" + (zygiskSha() || "?"));
+    lines.push("zygisk_size=" + (META.zygisk && META.zygisk.size ? META.zygisk.size : "?"));
     lines.push("kernel_release=" + (ctx.release || "?"));
     lines.push("expected_release=" + (expectedReleases().join(",") || "?"));
     lines.push("kernel_source=" + (META.kernelSource || "?"));
@@ -471,10 +484,12 @@
     var kmiName = ctx.kmi.kmi;
     var koRel = "ko/" + kmiName + "/tr1inj_proto.ko";
     var lPath = loaderPath();
+    var zPath = zygiskPath();
     var files = [
       "module.prop",
       "preinit/preinit.conf",
       lPath,
+      zPath,
       "preinit/kmod/tr1inj_proto.ko",
       koRel,
       "webroot/index.html",
@@ -492,7 +507,7 @@
       "echo '--- module.prop ---'\n" +
       "cat \"$MODDIR/module.prop\" 2>/dev/null || true\n" +
       "echo '--- sha256 ---'\n" +
-      "for f in " + sq("preinit/kmod/tr1inj_proto.ko") + " " + sq(koRel) + " " + sq(lPath) + "; do\n" +
+      "for f in " + sq("preinit/kmod/tr1inj_proto.ko") + " " + sq(koRel) + " " + sq(lPath) + " " + sq(zPath) + "; do\n" +
       "  if [ -f \"$MODDIR/$f\" ]; then\n" +
       "    if command -v sha256sum >/dev/null 2>&1; then echo \"SHA $f $(sha256sum \"$MODDIR/$f\" 2>/dev/null | awk '{print $1}')\"; else echo \"SHA_UNAVAILABLE $f\"; fi\n" +
       "  fi\n" +
@@ -509,8 +524,10 @@
     });
     var expectedSha = (kmi && kmi.sha256 ? String(kmi.sha256) : "").toLowerCase();
     var expectedLoaderSha = loaderSha();
+    var expectedZygiskSha = zygiskSha();
     var coreMissing = missing.filter(function (f) {
-      return f === "module.prop" || f === "preinit/kmod/tr1inj_proto.ko" || f === koRel || f === lPath;
+      return f === "module.prop" || f === "preinit/kmod/tr1inj_proto.ko" || f === koRel ||
+        f === lPath || f === zPath;
     });
     var webMissing = missing.filter(function (f) { return f.indexOf("webroot/") === 0; });
     var hashBad = [];
@@ -522,6 +539,9 @@
     });
     if (hashes[lPath] && expectedLoaderSha && hashes[lPath] !== expectedLoaderSha) {
       hashBad.push(lPath + ": beklenen " + expectedLoaderSha.slice(0, 12) + "…, cihaz " + hashes[lPath].slice(0, 12) + "…");
+    }
+    if (hashes[zPath] && expectedZygiskSha && hashes[zPath] !== expectedZygiskSha) {
+      hashBad.push(zPath + ": beklenen " + expectedZygiskSha.slice(0, 12) + "…, cihaz " + hashes[zPath].slice(0, 12) + "…");
     }
     var output = r.out;
     if (coreMissing.length || hashBad.length) {
@@ -543,7 +563,8 @@
     return {
       status: "pass",
       detail: "modül dosyaları var, SHA-256 eşleşiyor (KMI: " + kmiName +
-        ", lkmloader: " + String(hashes[lPath] || "?").slice(0, 12) + "…)",
+        ", lkmloader: " + String(hashes[lPath] || "?").slice(0, 12) +
+        "…, zygisk: " + String(hashes[zPath] || "?").slice(0, 12) + "…)",
       output: output
     };
   }

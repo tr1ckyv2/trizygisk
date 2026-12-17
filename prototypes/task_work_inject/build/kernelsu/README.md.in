@@ -8,6 +8,7 @@
 - module_layout CRC: @MODULE_LAYOUT@
 - Modül durumu: imzasız `.ko` (stok imza anahtarıyla imzalanmadı).
 - Yükleme yöntemi: `lkmloader` (`preinit/bin/lkmloader`).
+- Zygisk: API v5 modülü (`zygisk/arm64-v8a.so`), şimdilik etkisiz iskelet.
 
 Bu ZIP'teki `.ko`, yukarıdaki çekirdek kaynağı ve commit için o ağacın kendi
 `Module.symvers` ve KMI sembol listeleriyle derlenmiş ve doğrulanmıştır.
@@ -26,10 +27,16 @@ cihazı (0600) oluşturur, birkaç kprobe/kretprobe kaydeder ve `dmesg` içine
 `tr1inj_proto: ready` yazar. KernelSU/KazeSU `preinit` aşamasında `lkmloader`
 ile sonraki açılışta yüklenir.
 
+`zygisk/arm64-v8a.so` Zygisk API v5 girişini (`zygisk_module_entry`) kaydeder ve
+dört specialize geri çağrısını boş bırakır. `zygisk_companion_entry` istemci
+soketini kapatır. Zygisk etkinse bu kütüphane zygote sürecine yüklenir; hiçbir
+JNI/PLT kancası kurmaz ve uygulama davranışını değiştirmez.
+
 ## Bu ne YAPMAZ?
 
-- Bir Zygisk modülü değildir. Zygisk API'si, zygote kancası, Zygisk servisi veya
-  uygulama başlatma bildirimi içermez.
+- Zygisk API v5 modülü kaydeder, ancak şimdilik etkisiz bir iskelettir;
+  JNI/PLT kancası, kök yardımcı (companion) protokolü veya uygulama başlatma
+  bildirimi içermez. Uygulama sürecinde enjeksiyon yapmaz.
 - Yüklendiği anda hiçbir uygulamaya enjeksiyon yapmaz. Enjeksiyon için root
   (`CAP_SYS_ADMIN`) bir kullanıcı programının `/dev/tr1inj` üzerine
   `PROTO_IOC_INJECT` ioctl'ini göndermesi gerekir.
@@ -41,6 +48,8 @@ ile sonraki açılışta yüklenir.
 
 - `module.prop` — KernelSU modül bilgileri.
 - `ko/<KMI>/tr1inj_proto.ko` — KMI başına çekirdek modülü.
+- `zygisk/arm64-v8a.so` — Rust ile derlenmiş Zygisk API v5 modül iskeleti;
+  girişi kaydeder, specialize geri çağrıları boştur.
 - `preinit/bin/lkmloader` — `arm64-v8a` için Android NDK ile statik derlenmiş
   `lkmloader` ikilisi. Kaynak: [Rouyashiki/lkmloader](https://github.com/Rouyashiki/lkmloader)
   (vendored kopya: `kernelsu/lkmloader/`), MIT lisansı; Copyright (c) 2026
@@ -50,8 +59,9 @@ ile sonraki açılışta yüklenir.
   duymaz.
 - `LICENSE.lkmloader` — `lkmloader` için MIT lisansı ve telif bildirimi.
 - `customize.sh` — kurulumda cihazın çekirdek sürümünü denetler, uygun `.ko`
-  dosyasını `preinit/kmod/` altına kopyalar ve `preinit/bin/lkmloader` dosyasını
-  çalıştırılabilir (0755) yapar.
+  dosyasını `preinit/kmod/` altına kopyalar, `preinit/bin/lkmloader` dosyasını
+  çalıştırılabilir (0755) yapar ve `zygisk/arm64-v8a.so` dosyasının varlığını
+  denetler.
 - `preinit/preinit.conf` — `exec? -t 15000 bin/lkmloader kmod/tr1inj_proto.ko`
   ile modülü yükler. Yollar preinit dizinine görelidir (ksud bu dizini açılış
   öncesi `/metadata` altına kopyalar; `/data/adb` preinit sırasında erişilebilir
@@ -74,8 +84,9 @@ yükleme yolunu / hataları gösterir:
 - modülün hangi yolla yüklendiği (`lkmloader`, `preinit/bin/lkmloader`),
 - modül yüklü mü (`/proc/modules`, `lsmod`, `/sys/module/tr1inj_proto`,
   `/dev/tr1inj`),
-- modül dosyalarının varlığı ve SHA-256'sı; `preinit/bin/lkmloader` dosyasının
-  varlığı ve `meta.js` içindeki beklenen SHA-256 ile eşleşmesi,
+- modül dosyalarının varlığı ve SHA-256'sı; `preinit/bin/lkmloader` ve
+  `zygisk/arm64-v8a.so` dosyalarının varlığı ve `meta.js` içindeki beklenen
+  SHA-256 ile eşleşmesi,
 - `preinit.conf` içeriği ve `bin/lkmloader kmod/tr1inj_proto.ko` yükleme
   satırının varlığı,
 - `dmesg` içinde `tr1inj_proto`, `lkmloader`, `loader:`, `ksu_preinit`
@@ -96,8 +107,8 @@ Her adım için **GEÇTİ / KALDI / UYARI / ATLANDI** ve kısa açıklama görü
 Sayfadaki **Copy log** düğmesi tam log metnini panoya kopyalar; **Log'u kaydet**
 düğmesi aynı metni indirir ve cihazda
 `/data/adb/modules/tr1inj_proto/last-report.log` dosyasına yazar. Log; çekirdek
-sürümü, yükleme yöntemi, lkmloader yolu/SHA-256'sı, modül durumu, tüm test
-sonuçları ve hata satırlarını içerir. Modül henüz yüklenmiyorsa WebUI'daki
+sürümü, yükleme yöntemi, lkmloader ve Zygisk yolu/SHA-256'sı, modül durumu,
+tüm test sonuçları ve hata satırlarını içerir. Modül henüz yüklenmiyorsa WebUI'daki
 **lkmloader dene** düğmesi `preinit/bin/lkmloader` ile yüklemeyi bir kez dener
 (gerekirse `/data/local/tmp` kopyasına düşer) ve `dmesg` çıktısını loga ekler
 (modül zaten yüklüyse düğme kapalıdır).

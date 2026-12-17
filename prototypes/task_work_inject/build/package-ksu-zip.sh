@@ -22,6 +22,8 @@ Required:
                          (repeatable; one per --ko).
   --lkmloader PATH       Static aarch64 lkmloader binary for
                          preinit/bin/lkmloader (required).
+  --zygisk-so PATH       Zygisk arm64-v8a shared library for
+                         zygisk/arm64-v8a.so (required).
 
 Options:
   --author NAME          module.prop author (default: tr1ckyv2).
@@ -39,7 +41,7 @@ Options:
 
 ZIP contents: module.prop, README.md, LICENSE.lkmloader, customize.sh,
 preinit/preinit.conf, preinit/bin/lkmloader, ko/<KMI>/tr1inj_proto.ko,
-webroot/{index.html,style.css,app.js,meta.js,bins}.
+zygisk/arm64-v8a.so, webroot/{index.html,style.css,app.js,meta.js,bins}.
 EOF
 }
 
@@ -51,7 +53,7 @@ die() {
 VERSION=""
 OUT=""
 AUTHOR="tr1ckyv2"
-DESCRIPTION="Experimental tr1inj kernel-module prototype for stock GKI (not a Zygisk module)."
+DESCRIPTION="Experimental tr1inj kernel-module prototype for stock GKI with an inert Zygisk API v5 module."
 KERNEL_SOURCE="Stok GKI (Android Common Kernel android16-6.12)"
 KERNEL_COMMIT="-"
 MODULE_LAYOUT="-"
@@ -62,6 +64,7 @@ REL_VALUES=()
 BUILD_TYPE="prod"
 KERNEL_CONFIG=""
 LOADER_PATH=""
+ZYGISK_PATH=""
 BIN_NAMES=()
 BIN_PATHS=()
 
@@ -117,6 +120,11 @@ while [[ $# -gt 0 ]]; do
             LOADER_PATH="$2"
             shift 2
             ;;
+        --zygisk-so)
+            [[ $# -ge 2 ]] || die "--zygisk-so requires a value"
+            ZYGISK_PATH="$2"
+            shift 2
+            ;;
         --bin)
             [[ $# -ge 2 ]] || die "--bin requires NAME=PATH"
             spec="$2"
@@ -164,6 +172,9 @@ done
 [[ -n "$LOADER_PATH" ]] || die "--lkmloader is required"
 [[ -f "$LOADER_PATH" && -s "$LOADER_PATH" ]] \
     || die "--lkmloader file missing or empty: $LOADER_PATH"
+[[ -n "$ZYGISK_PATH" ]] || die "--zygisk-so is required"
+[[ -f "$ZYGISK_PATH" && -s "$ZYGISK_PATH" ]] \
+    || die "--zygisk-so file missing or empty: $ZYGISK_PATH"
 [[ "$AUTHOR" != *$'\n'* ]] || die "--author must be a single line"
 [[ "$DESCRIPTION" != *$'\n'* ]] || die "--description must be a single line"
 [[ -n "$KERNEL_SOURCE" && "$KERNEL_SOURCE" != *$'\n'* ]] \
@@ -223,9 +234,11 @@ done
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/tr1inj-ksu.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 STAGE="$TMP/stage"
-mkdir -p "$STAGE/preinit/bin" "$STAGE/ko" "$STAGE/webroot"
+mkdir -p "$STAGE/preinit/bin" "$STAGE/ko" "$STAGE/webroot" "$STAGE/zygisk"
 cp "$LOADER_PATH" "$STAGE/preinit/bin/lkmloader"
 chmod 0755 "$STAGE/preinit/bin/lkmloader"
+cp "$ZYGISK_PATH" "$STAGE/zygisk/arm64-v8a.so"
+chmod 0644 "$STAGE/zygisk/arm64-v8a.so"
 # MIT requires the copyright and permission notice to travel with copies.
 cp "$TEMPLATE_DIR/lkmloader/LICENSE" "$STAGE/LICENSE.lkmloader"
 chmod 0644 "$STAGE/LICENSE.lkmloader"
@@ -306,6 +319,9 @@ cp "$TEMPLATE_DIR/preinit.conf" "$STAGE/preinit/preinit.conf"
 LOADER_SHA="$(sha256sum "$LOADER_PATH" | awk '{print $1}')"
 [[ "$LOADER_SHA" =~ ^[0-9a-f]{64}$ ]] || die "cannot compute sha256 for $LOADER_PATH"
 LOADER_SIZE="$(wc -c < "$LOADER_PATH" | tr -d ' ')"
+ZYGISK_SHA="$(sha256sum "$ZYGISK_PATH" | awk '{print $1}')"
+[[ "$ZYGISK_SHA" =~ ^[0-9a-f]{64}$ ]] || die "cannot compute sha256 for $ZYGISK_PATH"
+ZYGISK_SIZE="$(wc -c < "$ZYGISK_PATH" | tr -d ' ')"
 json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"
@@ -351,10 +367,12 @@ fi
     printf '  "kernelSource": "%s",\n' "$(json_escape "$KERNEL_SOURCE")"
     printf '  "kernelCommit": "%s",\n' "$(json_escape "$KERNEL_COMMIT")"
     printf '  "moduleLayout": "%s",\n' "$(json_escape "$MODULE_LAYOUT")"
-    printf '  "webuiVersion": 2,\n'
+    printf '  "webuiVersion": 3,\n'
     printf '  "loadMethod": "lkmloader",\n'
     printf '  "lkmloader": {"path": "preinit/bin/lkmloader", "sha256": "%s", "size": %s},\n' \
         "$(json_escape "$LOADER_SHA")" "$LOADER_SIZE"
+    printf '  "zygisk": {"path": "zygisk/arm64-v8a.so", "sha256": "%s", "size": %s},\n' \
+        "$(json_escape "$ZYGISK_SHA")" "$ZYGISK_SIZE"
     printf '  "expectedConfig": {\n'
     json_count=0
     while IFS=$'\t' read -r cfg_key cfg_value; do
@@ -385,7 +403,7 @@ mkdir -p "$(dirname "$OUT")"
 OUT_ABS="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 rm -f "$OUT_ABS"
 ZIP_FILES=(README.md LICENSE.lkmloader customize.sh module.prop \
-    preinit/preinit.conf preinit/bin/lkmloader \
+    preinit/preinit.conf preinit/bin/lkmloader zygisk/arm64-v8a.so \
     webroot/index.html webroot/style.css webroot/app.js webroot/meta.js)
 for ((i = 0; i < ${#KO_KMIS[@]}; i++)); do
     ZIP_FILES+=("ko/${KO_KMIS[$i]}/tr1inj_proto.ko")

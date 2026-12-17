@@ -25,6 +25,12 @@ if [ ! -f "$tr1inj_loader" ]; then
 fi
 chmod 0755 "$tr1inj_loader" || abort "tr1inj_proto: lkmloader calistirilamadi."
 
+tr1inj_zygisk="$MODPATH/zygisk/arm64-v8a.so"
+if [ ! -f "$tr1inj_zygisk" ]; then
+    abort "tr1inj_proto: zygisk/arm64-v8a.so ZIP icinde yok."
+fi
+chmod 0644 "$tr1inj_zygisk" 2>/dev/null || true
+
 if [ -r /sys/module/module/parameters/sig_enforce ] \
     && [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = "Y" ]; then
     ui_print "! tr1inj_proto: sig_enforce=Y; imzasiz modul cekirdek tarafindan reddedilebilir."
@@ -39,5 +45,6 @@ if [ -d "$MODPATH/webroot/bin" ]; then
 fi
 
 ui_print "- tr1inj_proto: $tr1inj_kmi modulu lkmloader ile preinit icin hazirlandi (sonraki acilista yuklenir)."
+ui_print "- tr1inj_proto: Zygisk API v5 modulu (zygisk/arm64-v8a.so) kuruldu; simdilik etkisiz iskelet."
 ui_print "- tr1inj_proto: WebUI hazir; KernelSU/KazeSU modul kartindan 'WebUI' ile acin."
 ui_print "- Not: Bu modul tek basina enjeksiyon yapmaz; ZIP icindeki README.md dosyasini okuyun."
