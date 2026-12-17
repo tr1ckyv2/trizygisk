@@ -8,7 +8,7 @@
 - module_layout CRC: @MODULE_LAYOUT@
 - Modül durumu: imzasız `.ko` (stok imza anahtarıyla imzalanmadı).
 - Yükleme yöntemi: `lkmloader` (`preinit/bin/lkmloader`).
-- Zygisk: API v5 modülü (`zygisk/arm64-v8a.so`), şimdilik etkisiz iskelet.
+- Zygisk: API v5 modülü (`zygisk/arm64-v8a.so`); varsayılan olarak etkisiz, yalnız `zygisk/target.conf` ile açıkça seçilen süreçte kök companion üzerinden enjeksiyon ister.
 
 Bu ZIP'teki `.ko`, yukarıdaki çekirdek kaynağı ve commit için o ağacın kendi
 `Module.symvers` ve KMI sembol listeleriyle derlenmiş ve doğrulanmıştır.
@@ -27,29 +27,43 @@ cihazı (0600) oluşturur, birkaç kprobe/kretprobe kaydeder ve `dmesg` içine
 `tr1inj_proto: ready` yazar. KernelSU/KazeSU `preinit` aşamasında `lkmloader`
 ile sonraki açılışta yüklenir.
 
-`zygisk/arm64-v8a.so` Zygisk API v5 girişini (`zygisk_module_entry`) kaydeder ve
-dört specialize geri çağrısını boş bırakır. `zygisk_companion_entry` istemci
-soketini kapatır. Zygisk etkinse bu kütüphane zygote sürecine yüklenir; hiçbir
-JNI/PLT kancası kurmaz ve uygulama davranışını değiştirmez.
+`zygisk/arm64-v8a.so` Zygisk API v5 girişini (`zygisk_module_entry`) kaydeder.
+Varsayılan olarak dört specialize geri çağrısı da etkisizdir ve hiçbir
+JNI/PLT kancası kurmaz. Yalnız modül dizininde `zygisk/target.conf` varsa ve
+uygulama süreç adı bu dosyada yazıyorsa `preAppSpecialize` kök companion
+soketini açar ve saklar; `postAppSpecialize` uygulama UID'si etkin olduktan
+sonra companion'dan `/dev/tr1inj` üzerine `PROTO_IOC_INJECT` ioctl'ini ister.
+Companion PID/başlangıç zamanı/etkin UID'yi `/proc/<pid>` üzerinden doğrular
+ve hedef adresin yazılabilir bir eşleme içinde olduğunu denetler. Bu dosya
+ZIP'te yoktur; kurulum enjeksiyon yapmaz.
 
 ## Bu ne YAPMAZ?
 
-- Zygisk API v5 modülü kaydeder, ancak şimdilik etkisiz bir iskelettir;
-  JNI/PLT kancası, kök yardımcı (companion) protokolü veya uygulama başlatma
-  bildirimi içermez. Uygulama sürecinde enjeksiyon yapmaz.
-- Yüklendiği anda hiçbir uygulamaya enjeksiyon yapmaz. Enjeksiyon için root
-  (`CAP_SYS_ADMIN`) bir kullanıcı programının `/dev/tr1inj` üzerine
-  `PROTO_IOC_INJECT` ioctl'ini göndermesi gerekir.
-- Bu ZIP'te böyle bir tetikleyici, test koşucusu, daemon veya otomatik
-  uygulama başlatıcı **yoktur**. Proje test koşucusu ayrıdır ve QEMU testi
-  içindir. Kurulumdan sonra cihazda enjeksiyon kendiliğinden çalışmaz.
+- Zygisk modülü varsayılan olarak etkisizdir: `zygisk/target.conf` yoksa
+  companion'a bağlanmaz ve hiçbir uygulamaya dokunmaz. JNI/PLT kancası
+  kurmaz.
+- Hedef seçici dosya yalnız açıkça oluşturulursa companion yolu çalışır;
+  bu da otomatik toplu enjeksiyon değildir. Companion yalnız PID/başlangıç
+  zamanı/etkin UID (`>= 10000`) ve yazılabilir hedef adres doğrulandıktan
+  sonra tek bir `PROTO_IOC_INJECT` ioctl'i gönderir.
+- `TR1INJ_TESTING=1` gerektiren çekirdek test parametreleri prod build'de
+  yoktur; prod build'de otomatik enjeksiyon veya test senaryosu çalışmaz.
+- Bu ZIP'te bir test koşucusu, daemon veya uygulama başlatıcı **yoktur**.
+  Proje test koşucusu ayrıdır ve QEMU testi içindir.
 
 ## İçerik
 
 - `module.prop` — KernelSU modül bilgileri.
 - `ko/<KMI>/tr1inj_proto.ko` — KMI başına çekirdek modülü.
-- `zygisk/arm64-v8a.so` — Rust ile derlenmiş Zygisk API v5 modül iskeleti;
-  girişi kaydeder, specialize geri çağrıları boştur.
+- `zygisk/arm64-v8a.so` — Rust ile derlenmiş Zygisk API v5 modülü; girişi
+  kaydeder, varsayılan olarak etkisizdir. Tek tetikleyici açık hedef seçici
+  `zygisk/target.conf` dosyasıdır; dosya yoksa hiçbir şey yapmaz. Biçim:
+  satır başına bir süreç adı (ör. `com.example.app`), boş satırlar ve `#`
+  yorumları yok sayılır. Dosya ZIP'te yoktur; kullanıcı modül dizininde
+  oluşturur. Eşleşen süreçte `preAppSpecialize` kök companion soketini açar,
+  `postAppSpecialize` enjeksiyon isteğini gönderir. Protokol 48 baytlık
+  istek ve 24 baytlık yanıt kullanır; companion PID/başlangıç zamanı/etkin
+  UID ve yazılabilir adres aralığını doğrular.
 - `preinit/bin/lkmloader` — `arm64-v8a` için Android NDK ile statik derlenmiş
   `lkmloader` ikilisi. Kaynak: [Rouyashiki/lkmloader](https://github.com/Rouyashiki/lkmloader)
   (vendored kopya: `kernelsu/lkmloader/`), MIT lisansı; Copyright (c) 2026
