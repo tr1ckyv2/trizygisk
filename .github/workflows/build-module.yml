@@ -48,14 +48,34 @@ jobs:
         run: |
           set -euo pipefail
           sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          sdkmanager="$(find "$sdk_root/cmdline-tools" -type f -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -z "$sdkmanager" ]]; then
-            echo "sdkmanager not found under $sdk_root/cmdline-tools" >&2
-            exit 1
+          ndk_version="27.2.12479018"
+          ndk_dir=""
+          for candidate in "${ANDROID_NDK_HOME:-}" "$sdk_root/ndk/$ndk_version" "$HOME/tr1inj-ndk-r27c"; do
+            if [[ -n "$candidate" && -d "$candidate/toolchains/llvm/prebuilt/linux-x86_64" ]]; then
+              ndk_dir="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$ndk_dir" ]]; then
+            sdkmanager="$(find "$sdk_root/cmdline-tools" -type f -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$sdkmanager" && -w "$sdk_root" ]]; then
+              yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null || true
+              "$sdkmanager" --sdk_root="$sdk_root" "ndk;$ndk_version"
+              ndk_dir="$sdk_root/ndk/$ndk_version"
+            else
+              # Self-hosted runner may have no Android SDK; fetch NDK r27c directly.
+              ndk_zip="/tmp/tr1inj-ndk-r27c.zip"
+              ndk_tmp="$(mktemp -d)"
+              ndk_dir="$HOME/tr1inj-ndk-r27c"
+              rm -rf "$ndk_dir"
+              curl -fsSL -o "$ndk_zip" "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
+              unzip -q "$ndk_zip" -d "$ndk_tmp"
+              mv "$ndk_tmp/android-ndk-r27c" "$ndk_dir"
+              rm -rf "$ndk_tmp" "$ndk_zip"
+            fi
           fi
-          yes | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null || true
-          "$sdkmanager" --sdk_root="$sdk_root" "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$sdk_root/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "Using Android NDK at $ndk_dir"
+          echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
 
       - name: Build lkmloader for preinit
         run: bash prototypes/task_work_inject/build/build-lkmloader.sh --out dist/bin
