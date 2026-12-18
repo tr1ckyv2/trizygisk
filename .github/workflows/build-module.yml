@@ -28,7 +28,7 @@ permissions:
 jobs:
   verifier:
     name: Build module verifier
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, local-build]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -93,7 +93,7 @@ jobs:
   build:
     name: Build and verify tr1inj_proto.ko
     needs: verifier
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, local-build]
     timeout-minutes: 30
     container:
       image: ghcr.io/ylarod/ddk-min:android16-6.12-20261202
@@ -176,7 +176,7 @@ jobs:
   package:
     name: Package KernelSU ZIP
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, local-build]
     env:
       RELEASE: ${{ inputs.release || '6.12.97-android16-7-g68cbc68b62af-ab17208047-4k' }}
     steps:

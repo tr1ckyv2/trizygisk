@@ -43,7 +43,7 @@ permissions:
 jobs:
   verifier:
     name: Build module verifier
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, local-build]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -108,7 +108,7 @@ jobs:
   build:
     name: Build tr1inj_proto.ko for custom kernel
     needs: verifier
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, local-build]
     timeout-minutes: 120
     container:
       image: ghcr.io/ylarod/ddk-min:android16-6.12-20261202
@@ -223,7 +223,7 @@ jobs:
   package:
     name: Package custom-kernel KernelSU ZIP
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, local-build]
     env:
       CUSTOM_REPO: ${{ inputs.kernel_repo || 'Dodge-CLO/android_kernel_oneplus_sm8750' }}
       CUSTOM_REF: ${{ inputs.kernel_ref || 'celerity-6.12' }}
