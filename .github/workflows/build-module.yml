@@ -177,8 +177,9 @@ jobs:
       - name: Prepare exact stock GKI tree
         run: |
           set -euo pipefail
-          # Free space used by the DDK image's stale 6.12.76 source/kdir.
-          rm -rf /opt/ddk/src/android16-6.12 /opt/ddk/kdir/android16-6.12
+          # Free space used by the DDK image's stale 6.12.76 source/kdir and
+          # clean the previous self-hosted build tree before extracting again.
+          rm -rf /opt/ddk/src/android16-6.12 /opt/ddk/kdir/android16-6.12 /tmp/tr1inj-gki
           bash prototypes/task_work_inject/build/prepare-gki-tree.sh \
             --tag "$GKI_TAG" \
             --build-id "$GKI_BUILD_ID" \

@@ -74,7 +74,9 @@ grep -q 'zygisk_target_conf=' "$TMP/app.js" || fail "app.js lacks zygisk_target_
 grep -q 'zygisk_hook_conf=' "$TMP/app.js" || fail "app.js lacks zygisk_hook_conf report field"
 grep -q 'tr1inj_zygisk' "$TMP/app.js" || fail "app.js lacks tr1inj_zygisk logcat filter"
 grep -q 'stepZygisk' "$TMP/app.js" || fail "app.js lacks stepZygisk"
-pass "app.js includes Zygisk diagnostics and report fields"
+grep -q 'deriveKmi' "$TMP/app.js" || fail "app.js lacks KMI derivation"
+! grep -q 'birebir aynı' "$TMP/app.js" || fail "app.js still requires an exact release match"
+pass "app.js includes Zygisk diagnostics, report fields, and KMI matching"
 
 unzip -p "$TMP/tr1inj.zip" webroot/meta.js > "$TMP/meta.js"
 grep -q '"version": "'"$SHA"'"' "$TMP/meta.js" || fail "meta.js lacks version"
@@ -100,6 +102,12 @@ grep -q '^description=.\+' "$TMP/module.prop" || fail "missing description"
 grep -qx 'description=Experimental tr1inj kernel-module prototype for stock GKI with an inert Zygisk API v5 module.' \
     "$TMP/module.prop" || fail "default module.prop description mismatch"
 pass "module.prop has required fields"
+
+if command -v node >/dev/null 2>&1; then
+    node "$TEST_DIR/webui-release-test.js" "$TMP/app.js" \
+        || fail "WebUI release KMI test failed on packaged app.js"
+    pass "packaged app.js passes WebUI release/KMI test"
+fi
 
 unzip -p "$TMP/tr1inj.zip" README.md > "$TMP/README.md"
 grep -q "$SHA" "$TMP/README.md" || fail "README lacks version"

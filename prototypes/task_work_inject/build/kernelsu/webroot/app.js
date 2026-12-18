@@ -4,7 +4,8 @@
 (function () {
   "use strict";
 
-  var META = window.TR1INJ_META || {
+  var root = typeof window !== "undefined" ? window : {};
+  var META = root.TR1INJ_META || {
     id: "tr1inj_proto",
     version: "?",
     buildType: "prod",
@@ -189,6 +190,29 @@
     var list = [];
     (META.kmis || []).forEach(function (k) { if (k.release) list.push(k.release); });
     return list;
+  }
+
+  // Derive KMI from uname -r, e.g. 6.12.97-android16-7-g... -> android16-6.12.
+  function deriveKmi(release) {
+    var rel = String(release || "").trim();
+    var android = rel.match(/^[^-]+-android([0-9]+)-/);
+    var version = rel.match(/^([0-9]+\.[0-9]+)\.[0-9]+/);
+    if (!android || !version) return "";
+    return "android" + android[1] + "-" + version[1];
+  }
+
+  function expectedKmis() {
+    var list = [];
+    (META.kmis || []).forEach(function (k) {
+      var name = k && k.kmi ? String(k.kmi) : deriveKmi(k && k.release);
+      if (name && list.indexOf(name) === -1) list.push(name);
+    });
+    return list;
+  }
+
+  function releaseMatchesKmi(release, kmis) {
+    var actualKmi = deriveKmi(release);
+    return !!actualKmi && (kmis || []).indexOf(actualKmi) !== -1;
   }
 
   function expectedLayout() {
@@ -419,24 +443,34 @@
   }
 
   async function stepRelease() {
-    var expected = expectedReleases();
+    var expected = expectedKmis();
     var actual = ctx.release || "";
-    var ok = expected.indexOf(actual) !== -1;
+    var actualKmi = deriveKmi(actual);
+    var ok = releaseMatchesKmi(actual, expected);
     renderMeta();
     if (!expected.length) {
-      return { status: "skip", detail: "meta.js içinde beklenen release yok", output: "uname -r: " + actual };
+      return { status: "skip", detail: "meta.js içinde beklenen KMI yok", output: "uname -r: " + actual };
+    }
+    if (!actualKmi) {
+      return {
+        status: "fail",
+        detail: "çekirdek KMI'si belirlenemedi: cihaz " + actual + ", ZIP " + expected.join(" | "),
+        output: "uname -r: " + actual + "\nbeklenen KMI: " + expected.join(" | ")
+      };
     }
     if (ok) {
       return {
         status: "pass",
-        detail: "uname -r ZIP'in beklediği release ile birebir aynı",
-        output: "uname -r: " + actual + "\nbeklenen: " + expected.join(" | ")
+        detail: "çekirdek KMI uyuşuyor: cihaz " + actualKmi + " (release " + actual + "), ZIP " + expected.join(" | "),
+        output: "uname -r: " + actual + "\nKMI: " + actualKmi + "\nbeklenen KMI: " + expected.join(" | ") +
+          "\nZIP release: " + expectedReleases().join(" | ")
       };
     }
     return {
       status: "fail",
-      detail: "çekirdek release uyuşmuyor: cihaz " + actual + ", ZIP " + expected.join(" | "),
-      output: "uname -r: " + actual + "\nbeklenen: " + expected.join(" | ")
+      detail: "çekirdek KMI uyuşmuyor: cihaz " + actual + " (KMI: " + actualKmi + "), ZIP " + expected.join(" | "),
+      output: "uname -r: " + actual + "\nKMI: " + actualKmi + "\nbeklenen KMI: " + expected.join(" | ") +
+        "\nZIP release: " + expectedReleases().join(" | ")
     };
   }
 
@@ -477,9 +511,13 @@
 
   async function stepModuleFiles() {
     var kmis = META.kmis || [];
+    var actualKmi = deriveKmi(ctx.release);
     var kmi = null;
     for (var i = 0; i < kmis.length; i++) {
-      if (kmis[i].release === ctx.release) { kmi = kmis[i]; break; }
+      if ((actualKmi && kmis[i].kmi === actualKmi) || kmis[i].release === ctx.release) {
+        kmi = kmis[i];
+        break;
+      }
     }
     if (!kmi) kmi = kmis[0] || null;
     ctx.kmi = kmi || { kmi: "android16-6.12", sha256: "" };
@@ -1152,6 +1190,15 @@
     } else {
       runAll();
     }
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      deriveKmi: deriveKmi,
+      expectedKmis: expectedKmis,
+      releaseMatchesKmi: releaseMatchesKmi
+    };
+    return;
   }
 
   if (document.readyState === "loading") {

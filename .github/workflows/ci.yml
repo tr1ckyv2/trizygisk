@@ -24,6 +24,9 @@ jobs:
       - name: Run Cargo check
         run: cargo check --workspace --all-targets --locked
 
+      - name: Run WebUI release KMI test
+        run: node prototypes/task_work_inject/build/tests/webui-release-test.js
+
       - name: Run KMI whitelist check script
         run: |
           set -euo pipefail
