@@ -171,11 +171,17 @@ jobs:
               missing=1
             fi
           done
+          for header in dwarf.h openssl/ssl.h libelf.h; do
+            if [[ ! -f "/usr/include/$header" ]]; then
+              echo "missing header: $header"
+              missing=1
+            fi
+          done
           if [[ "$missing" == "1" ]]; then
             if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
               sudo apt-get update -qq
               sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-                build-essential flex bison bc libssl-dev libelf-dev clang lld llvm python3 perl
+                build-essential flex bison bc libssl-dev libelf-dev libdw-dev clang lld llvm python3 perl
             else
               echo "missing kernel build tools and passwordless sudo is unavailable" >&2
               exit 1
