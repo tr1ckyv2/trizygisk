@@ -130,8 +130,6 @@ jobs:
     needs: verifier
     runs-on: [self-hosted, Linux, X64, local-build]
     timeout-minutes: 120
-    container:
-      image: ghcr.io/ylarod/ddk-min:android16-6.12-20261202
     env:
       CUSTOM_REPO: ${{ inputs.kernel_repo || 'Dodge-CLO/android_kernel_oneplus_sm8750' }}
       CUSTOM_REF: ${{ inputs.kernel_ref || 'celerity-6.12' }}
@@ -139,6 +137,7 @@ jobs:
       CUSTOM_RELEASE: ${{ inputs.kernel_release || '6.12.97-android16-7-g49288a0ab172-dirty-4k' }}
       DEFCONFIG: ${{ inputs.defconfig || 'gki_defconfig' }}
       MODULE_TYPE: ${{ inputs.module_type || 'prod' }}
+      CROSS_COMPILE: aarch64-linux-gnu-
     outputs:
       short_sha: ${{ steps.meta.outputs.short_sha }}
       resolved_commit: ${{ steps.resolve.outputs.resolved_commit }}
@@ -161,6 +160,30 @@ jobs:
           short_sha="${GITHUB_SHA::7}"
           echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
           echo "Building tr1inj_proto for $CUSTOM_RELEASE from $CUSTOM_REPO (version $short_sha)"
+
+      - name: Install kernel build dependencies
+        run: |
+          set -euo pipefail
+          missing=0
+          for tool in gcc make flex bison bc perl python3 clang ld.lld; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing: $tool"
+              missing=1
+            fi
+          done
+          if [[ "$missing" == "1" ]]; then
+            if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+                build-essential flex bison bc libssl-dev libelf-dev clang lld llvm python3 perl
+            else
+              echo "missing kernel build tools and passwordless sudo is unavailable" >&2
+              exit 1
+            fi
+          fi
+          gcc --version | head -n1
+          clang --version | head -n1
+          make --version | head -n1
 
       - name: Prepare custom kernel tree and symvers
         id: resolve

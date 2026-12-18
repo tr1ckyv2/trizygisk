@@ -115,8 +115,6 @@ jobs:
     needs: verifier
     runs-on: [self-hosted, Linux, X64, local-build]
     timeout-minutes: 30
-    container:
-      image: ghcr.io/ylarod/ddk-min:android16-6.12-20261202
     env:
       RELEASE: ${{ inputs.release || '6.12.97-android16-7-g68cbc68b62af-ab17208047-4k' }}
       GKI_TAG: ${{ inputs.gki_tag || 'android16-6.12-2026-12_r2' }}
@@ -145,6 +143,30 @@ jobs:
           short_sha="${GITHUB_SHA::7}"
           echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
           echo "Building tr1inj_proto for $RELEASE (version $short_sha)"
+
+      - name: Install kernel build dependencies
+        run: |
+          set -euo pipefail
+          missing=0
+          for tool in gcc make flex bison bc perl python3 clang ld.lld; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing: $tool"
+              missing=1
+            fi
+          done
+          if [[ "$missing" == "1" ]]; then
+            if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+                build-essential flex bison bc libssl-dev libelf-dev clang lld llvm python3 perl
+            else
+              echo "missing kernel build tools and passwordless sudo is unavailable" >&2
+              exit 1
+            fi
+          fi
+          gcc --version | head -n1
+          clang --version | head -n1
+          make --version | head -n1
 
       - name: Prepare exact stock GKI tree
         run: |
