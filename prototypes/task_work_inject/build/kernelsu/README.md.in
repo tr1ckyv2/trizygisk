@@ -73,12 +73,15 @@ yapmaz ve kanca kurmaz.
   kurulur; dosya yoksa kanca API'leri hiç çağrılmaz. Biçim (boş satırlar ve
   `#` yorumları yok sayılır, bilinmeyen satırlar atlanır, en fazla bir `plt`
   ve bir `jni` satırı kullanılır):
-  - `plt <kütüphane> <sembol>` — `/proc/self/maps` içinde yol veya dosya adı
-    sonuyla eşleşen kütüphanede argümansız `int` döndüren PLT sembolü; ör.
-    `plt libc.so getpid`. Probe ilk çağrıda log yazar ve orijinali çağırır.
-  - `jni <sınıf> <metot> ()V` — belirtilen sınıfın `()V` imzalı native
-    metoduna probe koyar; ör. `jni com.example.Main probe ()V`. Probe ilk
-    çağrıda log yazar ve orijinali çağırır. Yalnız `()V` imzası desteklenir.
+  - `plt <kütüphane> <sembol> ()I` — `/proc/self/maps` içinde yol veya dosya
+    adı sonuyla eşleşen kütüphanede açık imzası `()I` olan (argümansız,
+    `int` dönen) PLT sembolü; ör. `plt libc.so getpid ()I`. İmza zorunludur;
+    eksik veya desteklenmeyen imzalar reddedilir ve kurulmaz. Probe ilk
+    çağrıda log yazar ve orijinali çağırır.
+  - `jni <sınıf> <metot> ()V` — belirtilen sınıfın açık imzası `()V` olan
+    native metoduna probe koyar; ör. `jni com.example.Main probe ()V`.
+    Yalnız `()V` imzası desteklenir; eksik veya başka imzalar reddedilir.
+    Probe ilk çağrıda log yazar ve orijinali çağırır.
   Kancalar kurulunca modülün kütüphanesi `DLCLOSE_MODULE_LIBRARY` seçeneğiyle
   süreçte tutulur; `hook.conf` ZIP'te yoktur.
 - `preinit/bin/lkmloader` — `arm64-v8a` için Android NDK ile statik derlenmiş

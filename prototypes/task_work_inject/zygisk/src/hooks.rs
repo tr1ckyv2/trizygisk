@@ -6,10 +6,13 @@
 //! lists an explicit entry. Each probe forwards to the original function and
 //! logs only the first call. Supported entries:
 //!
-//! - `plt <library> <symbol>`: a library path or basename suffix from
-//!   `/proc/self/maps` and a no-argument `int` PLT symbol.
-//! - `jni <class> <method> ()V`: a native method with signature `()V`.
+//! - `plt <library> <symbol> ()I`: a library path or basename suffix from
+//!   `/proc/self/maps`, a PLT symbol and its explicit signature. Only `()I`
+//!   (no arguments, `int` return) is supported; other signatures are rejected.
+//! - `jni <class> <method> ()V`: a native method with its explicit signature.
+//!   Only `()V` is supported; other signatures are rejected.
 //!
+//! Unsupported signatures and malformed lines are rejected, not installed.
 //! At most one PLT and one JNI entry are used; extra valid entries are ignored.
 
 use crate::log;
@@ -31,6 +34,7 @@ pub enum HookEntry {
     Plt {
         library: String,
         symbol: String,
+        signature: String,
     },
     Jni {
         class_name: String,
@@ -74,10 +78,14 @@ pub fn read_hook_config(module_dir_fd: RawFd) -> Option<String> {
     read_config_file(module_dir_fd, HOOK_CONFIG_PATH)
 }
 
-/// Parse explicit hook entries; comments, blank lines, unknown lines and
-/// unsupported signatures are ignored. At most one PLT and one JNI entry.
-pub fn parse_hooks(text: &str) -> Vec<HookEntry> {
+/// Parse explicit hook entries and count rejected lines.
+///
+/// Comments and blank lines are ignored. Lines with an unknown command,
+/// missing fields, an unsupported signature or a second entry of the same
+/// kind are rejected and counted. At most one PLT and one JNI entry are kept.
+pub fn parse_hooks_detailed(text: &str) -> (Vec<HookEntry>, usize) {
     let mut out = Vec::new();
+    let mut rejected = 0usize;
     let mut has_plt = false;
     let mut has_jni = false;
     for line in text.lines().map(str::trim) {
@@ -86,11 +94,14 @@ pub fn parse_hooks(text: &str) -> Vec<HookEntry> {
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.as_slice() {
-            ["plt", library, symbol] if !has_plt && !library.is_empty() && !symbol.is_empty() => {
+            ["plt", library, symbol, "()I"]
+                if !has_plt && !library.is_empty() && !symbol.is_empty() =>
+            {
                 has_plt = true;
                 out.push(HookEntry::Plt {
                     library: (*library).to_owned(),
                     symbol: (*symbol).to_owned(),
+                    signature: "()I".to_owned(),
                 });
             }
             ["jni", class_name, method_name, "()V"]
@@ -103,10 +114,15 @@ pub fn parse_hooks(text: &str) -> Vec<HookEntry> {
                     signature: "()V".to_owned(),
                 });
             }
-            _ => {}
+            _ => rejected += 1,
         }
     }
-    out
+    (out, rejected)
+}
+
+/// Parse explicit hook entries; rejected lines are omitted.
+pub fn parse_hooks(text: &str) -> Vec<HookEntry> {
+    parse_hooks_detailed(text).0
 }
 
 /// Combine a `major:minor` pair like bionic `makedev`.
@@ -272,7 +288,12 @@ pub fn activate(config: Option<&str>, api: &HookApi) -> HookReport {
     let Some(config) = config else {
         return report;
     };
-    let entries = parse_hooks(config);
+    let (entries, rejected) = parse_hooks_detailed(config);
+    if rejected > 0 {
+        log::warn(&format!(
+            "hook config rejected unsupported entries={rejected}"
+        ));
+    }
     if entries.is_empty() {
         log::info("hook config has no valid entries");
         return report;
@@ -289,7 +310,11 @@ pub fn activate(config: Option<&str>, api: &HookApi) -> HookReport {
     let mut plt_old: Option<*mut c_void> = None;
     for entry in entries {
         match entry {
-            HookEntry::Plt { library, symbol } => {
+            HookEntry::Plt {
+                library,
+                symbol,
+                signature,
+            } => {
                 let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
                 let Some(id) = find_library_id(&maps, &library) else {
                     log::warn(&format!(
@@ -300,7 +325,10 @@ pub fn activate(config: Option<&str>, api: &HookApi) -> HookReport {
                 };
                 match install_plt(api, id, &symbol) {
                     Ok(old_ptr) => {
-                        store_label(&PLT_LABEL, format!("symbol={symbol} library={library}"));
+                        store_label(
+                            &PLT_LABEL,
+                            format!("symbol={symbol} library={library} signature={signature}"),
+                        );
                         plt_old = Some(old_ptr);
                         report.plt_registered += 1;
                     }
@@ -442,10 +470,12 @@ mod tests {
     }
 
     #[test]
-    fn parser_keeps_explicit_entries_and_ignores_unknown_lines() {
+    fn parser_keeps_explicit_entries_and_rejects_unknown_lines() {
         let text = "\n# comment\nunknown command here\nplt libc.so getpid extra\n\
-                    plt libc.so getpid\nplt libc.so getuid\n\
-                    jni com.example.Main probe (I)V\njni com.example.Main probe ()V\n\
+                    plt libc.so getpid\nplt libc.so getpid (I)I\n\
+                    plt libc.so getpid ()I\nplt libc.so getuid ()I\n\
+                    jni com.example.Main probe (I)V\njni com.example.Main probe\n\
+                    jni com.example.Main probe ()I\njni com.example.Main probe ()V\n\
                     jni com.example.Main other ()V\n";
         let entries = parse_hooks(text);
         assert_eq!(
@@ -454,6 +484,7 @@ mod tests {
                 HookEntry::Plt {
                     library: "libc.so".to_owned(),
                     symbol: "getpid".to_owned(),
+                    signature: "()I".to_owned(),
                 },
                 HookEntry::Jni {
                     class_name: "com.example.Main".to_owned(),
@@ -462,8 +493,49 @@ mod tests {
                 },
             ]
         );
+        let (_, rejected) = parse_hooks_detailed(text);
+        assert_eq!(rejected, 9);
         assert!(parse_hooks("").is_empty());
         assert!(parse_hooks("# only comments\n").is_empty());
+    }
+
+    #[test]
+    fn unsupported_signatures_are_rejected_without_hook_api_calls() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        SET_OPTIONS.store(0, Ordering::SeqCst);
+        PLT_REGISTERS.store(0, Ordering::SeqCst);
+        PLT_COMMITS.store(0, Ordering::SeqCst);
+        JNI_HOOKS.store(0, Ordering::SeqCst);
+        let config = "plt libc.so getpid\nplt libc.so getpid (I)I\n\
+                      plt libc.so getpid (void)int\n\
+                      jni com.example.Main probe\n\
+                      jni com.example.Main probe (I)V\n\
+                      jni com.example.Main probe ()I\n";
+        let (entries, rejected) = parse_hooks_detailed(config);
+        assert!(entries.is_empty());
+        assert_eq!(rejected, 6);
+        let api = fake_api();
+        let report = activate(Some(config), &api);
+        assert_eq!(report, HookReport::default());
+        assert_eq!(SET_OPTIONS.load(Ordering::SeqCst), 0);
+        assert_eq!(PLT_REGISTERS.load(Ordering::SeqCst), 0);
+        assert_eq!(PLT_COMMITS.load(Ordering::SeqCst), 0);
+        assert_eq!(JNI_HOOKS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn unsupported_plt_signature_is_not_used_next_to_valid_entry() {
+        let text = "plt libc.so getpid (I)I\nplt libc.so getuid ()I\n";
+        let entries = parse_hooks(text);
+        assert_eq!(
+            entries,
+            vec![HookEntry::Plt {
+                library: "libc.so".to_owned(),
+                symbol: "getuid".to_owned(),
+                signature: "()I".to_owned(),
+            }]
+        );
+        assert_eq!(parse_hooks_detailed(text).1, 1);
     }
 
     #[test]
@@ -519,7 +591,10 @@ mod tests {
             plt_register: None,
             plt_commit: None,
         };
-        let report = activate(Some("plt libc.so getpid\njni com.example.Main probe ()V\n"), &api);
+        let report = activate(
+            Some("plt libc.so getpid ()I\njni com.example.Main probe ()V\n"),
+            &api,
+        );
         assert_eq!(report.failed, 1);
         assert_eq!(report.plt_registered, 0);
         assert_eq!(report.jni_installed, 0);
@@ -527,7 +602,10 @@ mod tests {
         let mut api_with_option = fake_api();
         api_with_option.plt_register = None;
         api_with_option.hook_jni = None;
-        let report = activate(Some("plt libc.so getpid\njni com.example.Main probe ()V\n"), &api_with_option);
+        let report = activate(
+            Some("plt libc.so getpid ()I\njni com.example.Main probe ()V\n"),
+            &api_with_option,
+        );
         assert_eq!(report.failed, 2);
         assert_eq!(report.plt_registered, 0);
         assert_eq!(report.jni_installed, 0);
@@ -537,7 +615,7 @@ mod tests {
     fn missing_library_or_jni_env_logs_and_continues() {
         let _guard = TEST_LOCK.lock().unwrap();
         let api = fake_api();
-        let report = activate(Some("plt no_such_lib_xyz.so getpid\n"), &api);
+        let report = activate(Some("plt no_such_lib_xyz.so getpid ()I\n"), &api);
         assert_eq!(report.plt_registered, 0);
         assert_eq!(report.failed, 1);
 
@@ -554,7 +632,7 @@ mod tests {
         PLT_CALLS.store(0, Ordering::SeqCst);
         PLT_LOGGED.store(false, Ordering::SeqCst);
         ORIGINAL_PLT.store(ptr::null_mut(), Ordering::SeqCst);
-        store_label(&PLT_LABEL, "symbol=getpid library=libc.so".to_owned());
+        store_label(&PLT_LABEL, "symbol=getpid library=libc.so signature=()I".to_owned());
         let api = fake_api();
         let old = install_plt(
             &api,
