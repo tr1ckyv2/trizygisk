@@ -186,6 +186,7 @@ jobs:
             --src /tmp/tr1inj-gki/src \
             --kdir /tmp/tr1inj-gki/kdir \
             --work /tmp/tr1inj-gki/artifacts \
+            --cache-dir "$HOME/.cache/tr1inj-kernel" \
             --jobs 2
 
       - name: Build and verify module

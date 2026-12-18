@@ -208,6 +208,7 @@ jobs:
             --src "$src"
             --kdir "$kdir"
             --work "$work"
+            --cache-dir "$HOME/.cache/tr1inj-kernel"
             --jobs "$(nproc)"
           )
           if [ -n "${CUSTOM_COMMIT:-}" ]; then

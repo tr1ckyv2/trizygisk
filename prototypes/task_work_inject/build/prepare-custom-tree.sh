@@ -24,6 +24,7 @@ Required:
 Options:
   --commit FULL_SHA     Full 40-character commit SHA to build (optional; empty uses --ref)
   --defconfig NAME      arm64 defconfig name under arch/arm64/configs (default: gki_defconfig)
+  --cache-dir DIR       Keep reusing a cached source tarball here across builds (optional)
   --jobs N              Parallel make jobs (default: nproc)
   -h, --help            Show this help.
 
@@ -53,6 +54,7 @@ SRC=""
 KDIR=""
 WORK=""
 DEFCONFIG="gki_defconfig"
+CACHE_DIR=""
 JOBS="$(nproc 2>/dev/null || echo 1)"
 
 while [[ $# -gt 0 ]]; do
@@ -80,6 +82,11 @@ while [[ $# -gt 0 ]]; do
         --defconfig)
             [[ $# -ge 2 ]] || die "--defconfig requires a value"
             DEFCONFIG="$2"
+            shift 2
+            ;;
+        --cache-dir)
+            [[ $# -ge 2 ]] || die "--cache-dir requires a value"
+            CACHE_DIR="$2"
             shift 2
             ;;
         --src)
@@ -169,14 +176,34 @@ SRC="$(cd "$SRC" && pwd)"
 KDIR="$(cd "$KDIR" && pwd)"
 WORK="$(cd "$WORK" && pwd)"
 
-note "downloading $REPO at $RESOLVED"
+SRC_URL="https://codeload.github.com/${REPO}/tar.gz/${RESOLVED}"
 SRC_TAR="$WORK/custom-src.tar.gz"
-curl -fsSL --retry 3 -o "$SRC_TAR" \
-    "https://codeload.github.com/${REPO}/tar.gz/${RESOLVED}" \
-    || die "cannot download source for $REPO@$RESOLVED"
+if [[ -n "$CACHE_DIR" ]]; then
+    mkdir -p "$CACHE_DIR"
+    cache_key="${REPO//\//_}-${RESOLVED}"
+    SRC_TAR="$CACHE_DIR/custom-${cache_key}.tar.gz"
+    if [[ -s "$SRC_TAR" ]] && tar -tzf "$SRC_TAR" >/dev/null 2>&1; then
+        note "using cached source archive $SRC_TAR"
+    else
+        rm -f "$SRC_TAR"
+        note "downloading $REPO at $RESOLVED (cached to $SRC_TAR)"
+        tmp_tar="$SRC_TAR.part.$$"
+        if ! curl -fsSL --retry 3 -o "$tmp_tar" "$SRC_URL"; then
+            rm -f "$tmp_tar"
+            die "cannot download source for $REPO@$RESOLVED"
+        fi
+        mv "$tmp_tar" "$SRC_TAR"
+    fi
+else
+    note "downloading $REPO at $RESOLVED"
+    curl -fsSL --retry 3 -o "$SRC_TAR" "$SRC_URL" \
+        || die "cannot download source for $REPO@$RESOLVED"
+fi
 tar -xzf "$SRC_TAR" -C "$SRC" --strip-components=1 \
     || die "cannot extract source for $REPO@$RESOLVED"
-rm -f "$SRC_TAR"
+if [[ -z "$CACHE_DIR" ]]; then
+    rm -f "$SRC_TAR"
+fi
 
 [[ -f "$SRC/Makefile" ]] || die "kernel Makefile not found in $SRC"
 src_version="$(awk -F' = ' '

@@ -22,6 +22,7 @@ Required:
   --work DIR            Directory for downloaded CI artifacts
 
 Options:
+  --cache-dir DIR       Keep reusing a cached source tarball here across builds (optional)
   --jobs N              Parallel make jobs (default: nproc)
   -h, --help            Show this help.
 
@@ -45,6 +46,7 @@ RELEASE=""
 SRC=""
 KDIR=""
 WORK=""
+CACHE_DIR=""
 JOBS="$(nproc 2>/dev/null || echo 1)"
 
 while [[ $# -gt 0 ]]; do
@@ -77,6 +79,11 @@ while [[ $# -gt 0 ]]; do
         --work)
             [[ $# -ge 2 ]] || die "--work requires a value"
             WORK="$2"
+            shift 2
+            ;;
+        --cache-dir)
+            [[ $# -ge 2 ]] || die "--cache-dir requires a value"
+            CACHE_DIR="$2"
             shift 2
             ;;
         --jobs)
@@ -135,13 +142,32 @@ print(json.loads(text[start:])["commit"])
     || die "tag $TAG commit $tag_sha does not match release SHA $REL_SHA"
 note "tag commit: $tag_sha"
 
-note "downloading GKI source $TAG"
+SRC_URL="https://android.googlesource.com/kernel/common/+archive/refs/tags/${TAG}.tar.gz"
 SRC_TAR="$WORK/gki-src.tar.gz"
-curl -fsSL --retry 3 -o "$SRC_TAR" \
-    "https://android.googlesource.com/kernel/common/+archive/refs/tags/${TAG}.tar.gz" \
-    || die "cannot download GKI source tag $TAG"
+if [[ -n "$CACHE_DIR" ]]; then
+    mkdir -p "$CACHE_DIR"
+    SRC_TAR="$CACHE_DIR/gki-${TAG}.tar.gz"
+    if [[ -s "$SRC_TAR" ]] && tar -tzf "$SRC_TAR" >/dev/null 2>&1; then
+        note "using cached source archive $SRC_TAR"
+    else
+        rm -f "$SRC_TAR"
+        note "downloading GKI source $TAG (cached to $SRC_TAR)"
+        tmp_tar="$SRC_TAR.part.$$"
+        if ! curl -fsSL --retry 3 -o "$tmp_tar" "$SRC_URL"; then
+            rm -f "$tmp_tar"
+            die "cannot download GKI source tag $TAG"
+        fi
+        mv "$tmp_tar" "$SRC_TAR"
+    fi
+else
+    note "downloading GKI source $TAG"
+    curl -fsSL --retry 3 -o "$SRC_TAR" "$SRC_URL" \
+        || die "cannot download GKI source tag $TAG"
+fi
 tar -xzf "$SRC_TAR" -C "$SRC" || die "cannot extract GKI source tag $TAG"
-rm -f "$SRC_TAR"
+if [[ -z "$CACHE_DIR" ]]; then
+    rm -f "$SRC_TAR"
+fi
 
 src_version="$(awk -F' = ' '
     /^VERSION = / { v = $2 }
