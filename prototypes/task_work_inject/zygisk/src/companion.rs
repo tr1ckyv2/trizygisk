@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 const DEVICE_PATH: &str = "/dev/tr1inj";
 const INJECT_REQ_SIZE: usize = 32;
@@ -37,9 +38,13 @@ unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
 }
 
+const VALIDATE_WAIT_MS: u64 = 3000;
+const VALIDATE_POLL_MS: u64 = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reject {
     Fields,
+    ReadStat,
     StartTime,
     Uid,
     Marker,
@@ -82,6 +87,16 @@ fn send_response(stream: &mut UnixStream, response: CompanionResponse) {
     let _ = stream.write_all(&response.encode());
 }
 
+fn validate_from_proc(req: &CompanionRequest) -> Result<(), Reject> {
+    let pid = req.pid;
+    let stat =
+        fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| Reject::ReadStat)?;
+    let status =
+        fs::read_to_string(format!("/proc/{pid}/status")).map_err(|_| Reject::ReadStat)?;
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).map_err(|_| Reject::ReadStat)?;
+    validate_identity(req, &stat, &status, &maps)
+}
+
 fn handle_client(mut stream: UnixStream) {
     let mut buf = [0u8; REQUEST_LEN];
     if stream.read_exact(&mut buf).is_err() {
@@ -117,34 +132,28 @@ fn handle_client(mut stream: UnixStream) {
         );
         return;
     }
-
     let pid = req.pid;
     log::info(&format!(
         "companion request pid={pid} uid={} start_time={} marker=0x{:x}",
         req.uid, req.start_time, req.marker_addr
     ));
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        log::warn(&format!("companion rejected pid={pid} reason=ReadStat"));
-        send_response(
-            &mut stream,
-            CompanionResponse {
-                status: STATUS_REJECTED,
-                errno: 0,
-                injected_addr: 0,
-            },
-        );
-        return;
-    };
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok();
-    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).ok();
-    let validated = match (status.as_deref(), maps.as_deref()) {
-        (Some(status), Some(maps)) => validate_identity(&req, &stat, status, maps),
-        _ => Err(Reject::Fields),
+    // The request is sent in preAppSpecialize while the process still has
+    // zygote privileges. Wait (bounded) until the target UID is active and
+    // the marker mapping exists.
+    let deadline = Instant::now() + Duration::from_millis(VALIDATE_WAIT_MS);
+    let validated = loop {
+        match validate_from_proc(&req) {
+            Ok(()) => break Ok(()),
+            Err(reject) => {
+                if Instant::now() >= deadline {
+                    break Err(reject);
+                }
+                std::thread::sleep(Duration::from_millis(VALIDATE_POLL_MS));
+            }
+        }
     };
     if let Err(reject) = validated {
-        log::warn(&format!(
-            "companion rejected pid={pid} reason={reject:?}"
-        ));
+        log::warn(&format!("companion rejected pid={pid} reason={reject:?}"));
         send_response(
             &mut stream,
             CompanionResponse {

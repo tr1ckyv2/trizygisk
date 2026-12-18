@@ -4,10 +4,12 @@
 //!
 //! The module is inert by default. It only connects to the root companion
 //! when `zygisk/target.conf` in the module directory lists the process name.
-//! In that case `preAppSpecialize` opens and exempts the companion socket,
-//! and `postAppSpecialize` (after the app UID is active) asks the companion
-//! to send `PROTO_IOC_INJECT` to `/dev/tr1inj`. It does not hook JNI or PLT
-//! symbols and does not change the preinit/lkmloader path.
+//! In that case `preAppSpecialize` opens and exempts the companion socket and
+//! sends the request while it still has zygote privileges. The companion waits
+//! for the app UID, then sends `PROTO_IOC_INJECT` to `/dev/tr1inj`. In
+//! `postAppSpecialize` the module waits (bounded) for the kernel marker write
+//! so its mapping stays loaded until the injection runs. It does not hook JNI
+//! or PLT symbols and does not change the preinit/lkmloader path.
 
 mod companion;
 mod log;
@@ -20,12 +22,13 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::ffi::CStr;
-use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
+use std::io::Write;
+use std::os::fd::{FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use protocol::{CompanionRequest, CompanionResponse, RESPONSE_LEN};
+use protocol::CompanionRequest;
 
 /// Zygisk module API version implemented by this module.
 pub const ZYGISK_API_VERSION: c_long = 5;
@@ -293,6 +296,62 @@ unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, args: *mut c_void)
         }
         return;
     }
+    // The companion socket is only writable with zygote privileges. Send the
+    // request now; the companion waits until the app UID is active before it
+    // sends the ioctl.
+    let target_uid = if args.uid.is_null() {
+        0
+    } else {
+        unsafe { *args.uid }
+    };
+    if target_uid < procfs::PROTO_HIDE_MIN_UID as c_int {
+        log::warn(&format!(
+            "target match process={process_name}: invalid target uid={target_uid}"
+        ));
+        unsafe {
+            close(socket_fd);
+        }
+        return;
+    }
+    let pid = unsafe { getpid() };
+    if pid <= 1 {
+        log::warn(&format!(
+            "target match process={process_name}: invalid pid={pid}"
+        ));
+        unsafe {
+            close(socket_fd);
+        }
+        return;
+    }
+    let Some(start_time) = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|text| procfs::parse_start_time(&text))
+    else {
+        log::warn(&format!(
+            "target match process={process_name}: start_time unavailable pid={pid}"
+        ));
+        unsafe {
+            close(socket_fd);
+        }
+        return;
+    };
+    let marker_addr = &MARKER as *const AtomicU64 as u64;
+    let request = CompanionRequest {
+        pid: pid as u32,
+        uid: target_uid as u32,
+        start_time,
+        marker_addr,
+        inject_magic: INJECT_MAGIC,
+        flags: 0,
+    };
+    let mut stream = unsafe { UnixStream::from_raw_fd(socket_fd) };
+    if let Err(err) = stream.write_all(&request.encode()) {
+        log::warn(&format!(
+            "target match process={process_name}: request write failed pid={pid} err={err}"
+        ));
+        return;
+    }
+    let socket_fd = stream.into_raw_fd();
     if PENDING_FD
         .compare_exchange(-1, socket_fd, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -304,74 +363,37 @@ unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, args: *mut c_void)
         return;
     }
     log::info(&format!(
-        "target match process={process_name}: companion fd={socket_fd} exempted"
+        "target match process={process_name}: request sent pid={pid} uid={target_uid} fd={socket_fd}"
     ));
 }
+
+const MARKER_WAIT_MS: u64 = 2000;
+const MARKER_POLL_MS: u64 = 10;
 
 unsafe extern "C" fn post_app_specialize(_module: *mut c_void, _args: *const c_void) {
     let socket_fd = PENDING_FD.swap(-1, Ordering::SeqCst);
     if socket_fd < 0 {
         return;
     }
-    let mut stream = unsafe { UnixStream::from_raw_fd(socket_fd) };
     let pid = unsafe { getpid() };
     let uid = unsafe { geteuid() };
-    if pid <= 1 || uid < procfs::PROTO_HIDE_MIN_UID {
-        log::warn(&format!(
-            "post_app_specialize: skipped pid={pid} uid={uid}"
-        ));
-        return;
+    let mut waited = 0u64;
+    while waited < MARKER_WAIT_MS && MARKER.load(Ordering::SeqCst) != INJECT_MAGIC {
+        std::thread::sleep(Duration::from_millis(MARKER_POLL_MS));
+        waited += MARKER_POLL_MS;
     }
-    let Some(start_time) = std::fs::read_to_string("/proc/self/stat")
-        .ok()
-        .and_then(|text| procfs::parse_start_time(&text))
-    else {
-        log::warn(&format!(
-            "post_app_specialize: start_time unavailable pid={pid} uid={uid}"
-        ));
-        return;
-    };
-    let marker_addr = &MARKER as *const AtomicU64 as u64;
-    let request = CompanionRequest {
-        pid: pid as u32,
-        uid,
-        start_time,
-        marker_addr,
-        inject_magic: INJECT_MAGIC,
-        flags: 0,
-    };
-    if let Err(err) = stream.write_all(&request.encode()) {
-        log::warn(&format!(
-            "post_app_specialize: request write failed pid={pid} err={err}"
-        ));
-        return;
+    let observed = MARKER.load(Ordering::SeqCst) == INJECT_MAGIC;
+    unsafe {
+        close(socket_fd);
     }
-    let mut response_buf = [0u8; RESPONSE_LEN];
-    if let Err(err) = stream.read_exact(&mut response_buf) {
-        log::warn(&format!(
-            "post_app_specialize: response read failed pid={pid} err={err}"
+    if observed {
+        log::info(&format!(
+            "companion ok pid={pid} uid={uid} marker=0x{INJECT_MAGIC:x} waited_ms={waited}"
         ));
-        return;
-    }
-    match CompanionResponse::decode(&response_buf) {
-        Ok(response) if response.status == protocol::STATUS_OK => {
-            let _ = MARKER.load(Ordering::SeqCst);
-            log::info(&format!(
-                "companion ok pid={pid} uid={uid} addr=0x{:x}",
-                response.injected_addr
-            ));
-        }
-        Ok(response) => {
-            log::warn(&format!(
-                "companion failed pid={pid} uid={uid} status={} errno={}",
-                response.status, response.errno
-            ));
-        }
-        Err(err) => {
-            log::warn(&format!(
-                "companion response decode failed pid={pid} err={err}"
-            ));
-        }
+    } else {
+        log::warn(&format!(
+            "companion marker not observed pid={pid} uid={uid} waited_ms={waited}"
+        ));
     }
 }
 
