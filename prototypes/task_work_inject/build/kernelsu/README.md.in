@@ -92,10 +92,11 @@ yapmaz ve kanca kurmaz.
   `preinit` sırasında kabuk ve `/apex` olmadığı için dinamik bağlayıcıya ihtiyaç
   duymaz.
 - `LICENSE.lkmloader` — `lkmloader` için MIT lisansı ve telif bildirimi.
-- `customize.sh` — kurulumda cihazın çekirdek sürümünü denetler, uygun `.ko`
-  dosyasını `preinit/kmod/` altına kopyalar, `preinit/bin/lkmloader` dosyasını
-  çalıştırılabilir (0755) yapar ve `zygisk/arm64-v8a.so` dosyasının varlığını
-  denetler.
+- `customize.sh` — kurulumda `uname -r` değerinden cihazın KMI'sini
+  (`android16-6.12` gibi) çıkarır; farklı release olsa bile aynı KMI'ya ait
+  `.ko` dosyasını kabul eder. Uygun `.ko` dosyasını `preinit/kmod/` altına
+  kopyalar, `preinit/bin/lkmloader` dosyasını çalıştırılabilir (0755) yapar
+  ve `zygisk/arm64-v8a.so` dosyasının varlığını denetler.
 - `preinit/preinit.conf` — `exec? -t 15000 bin/lkmloader kmod/tr1inj_proto.ko`
   ile modülü yükler. Yollar preinit dizinine görelidir (ksud bu dizini açılış
   öncesi `/metadata` altına kopyalar; `/data/adb` preinit sırasında erişilebilir

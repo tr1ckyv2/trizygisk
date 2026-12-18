@@ -195,18 +195,55 @@ cat > "$TMP/fakebin/uname" <<'EOF'
 echo "6.12.97-android16-7-gdeadbeef0000-dirty-4k"
 EOF
 chmod +x "$TMP/fakebin/uname"
+(
+    export PATH="$TMP/fakebin:$PATH"
+    export MODPATH="$TMP/module"
+    ui_print() { echo "$*"; }
+    abort() { echo "ABORT: $*" >&2; exit 1; }
+    . "$MODPATH/customize.sh"
+) > "$TMP/install-other-6.12.log" 2>&1 || {
+    cat "$TMP/install-other-6.12.log" >&2
+    fail "customize.sh rejected a different release in the same KMI"
+}
+cmp "$TMP/ko/$KMI/tr1inj_proto.ko" "$TMP/module/preinit/kmod/tr1inj_proto.ko" \
+    || fail "customize.sh did not copy the module for a same-KMI custom release"
+pass "customize.sh accepts a custom release in the same KMI"
+
+cat > "$TMP/fakebin/uname" <<'EOF'
+#!/bin/sh
+echo "6.12.97-android15-7-gdeadbeef0000-dirty-4k"
+EOF
+chmod +x "$TMP/fakebin/uname"
 if (
     export PATH="$TMP/fakebin:$PATH"
     export MODPATH="$TMP/module"
     ui_print() { echo "$*"; }
     abort() { echo "ABORT: $*" >&2; exit 1; }
     . "$MODPATH/customize.sh"
-) > "$TMP/install-other-6.12.log" 2>&1; then
-    fail "customize.sh accepted a different 6.12 release"
+) > "$TMP/install-other-kmi.log" 2>&1; then
+    fail "customize.sh accepted a different android generation for 6.12"
 fi
-grep -q 'ABORT:' "$TMP/install-other-6.12.log" \
-    || fail "customize.sh did not abort for a different 6.12 release"
-pass "customize.sh requires the exact release string"
+grep -q 'ABORT:' "$TMP/install-other-kmi.log" \
+    || fail "customize.sh did not abort for a different KMI"
+pass "customize.sh rejects a different KMI (android15-6.12)"
+
+cat > "$TMP/fakebin/uname" <<'EOF'
+#!/bin/sh
+echo "6.12.97-custom"
+EOF
+chmod +x "$TMP/fakebin/uname"
+if (
+    export PATH="$TMP/fakebin:$PATH"
+    export MODPATH="$TMP/module"
+    ui_print() { echo "$*"; }
+    abort() { echo "ABORT: $*" >&2; exit 1; }
+    . "$MODPATH/customize.sh"
+) > "$TMP/install-bad-kmi-format.log" 2>&1; then
+    fail "customize.sh accepted a release without an android KMI"
+fi
+grep -q "KMI'si belirlenemedi" "$TMP/install-bad-kmi-format.log" \
+    || fail "customize.sh did not report an unrecognized KMI"
+pass "customize.sh rejects a release whose KMI cannot be derived"
 
 CUSTOM_SOURCE="Dodge-CLO/android_kernel_oneplus_sm8750@celerity-6.12"
 CUSTOM_COMMIT="532e80b86c8845b61c8c35bfc0a915df827d8410"
@@ -241,9 +278,13 @@ unzip -p "$TMP/tr1inj-custom.zip" zygisk/arm64-v8a.so > "$TMP/zygisk-custom-chec
 cmp "$TMP/fake-zygisk.so" "$TMP/zygisk-custom-check" \
     || fail "custom zip zygisk/arm64-v8a.so differs from input"
 unzip -p "$TMP/tr1inj-custom.zip" customize.sh > "$TMP/customize-custom.sh"
-grep -qF "$CUSTOM_RELEASE" "$TMP/customize-custom.sh" || fail "custom customize.sh lacks exact release"
-! grep -q '6.12\.\*' "$TMP/customize-custom.sh" || fail "custom customize.sh still uses a KMI glob"
-pass "custom metadata and exact release reach the ZIP"
+grep -qF "'android16-6.12')" "$TMP/customize-custom.sh" \
+    || fail "customize.sh lacks the KMI matching case"
+! grep -qF '@KMI_CASES@' "$TMP/customize-custom.sh" \
+    || fail "customize.sh has an unreplaced KMI placeholder"
+! grep -qF "$CUSTOM_RELEASE" "$TMP/customize-custom.sh" \
+    || fail "customize.sh still matches an exact release string"
+pass "custom metadata reaches the ZIP and customize.sh checks KMI"
 
 mkdir -p "$TMP/module-custom" "$TMP/fakebin"
 unzip -q "$TMP/tr1inj-custom.zip" -d "$TMP/module-custom"
@@ -268,7 +309,26 @@ cmp "$TMP/ko/$KMI/tr1inj_proto.ko" "$TMP/module-custom/preinit/kmod/tr1inj_proto
     || fail "custom customize.sh did not make preinit/bin/lkmloader executable"
 cmp "$TMP/fake-zygisk.so" "$TMP/module-custom/zygisk/arm64-v8a.so" \
     || fail "custom customize.sh did not keep zygisk/arm64-v8a.so"
-pass "customize.sh accepts the exact custom release"
+pass "customize.sh accepts the custom release in KMI android16-6.12"
+
+cat > "$TMP/fakebin/uname" <<'EOF'
+#!/bin/sh
+echo "6.12.97-android16-7-g68cbc68b62af-ab17208047-4k"
+EOF
+chmod +x "$TMP/fakebin/uname"
+(
+    export PATH="$TMP/fakebin:$PATH"
+    export MODPATH="$TMP/module-custom"
+    ui_print() { echo "$*"; }
+    abort() { echo "ABORT: $*" >&2; exit 1; }
+    . "$MODPATH/customize.sh"
+) > "$TMP/install-custom-stock.log" 2>&1 || {
+    cat "$TMP/install-custom-stock.log" >&2
+    fail "custom customize.sh rejected a stock release in the same KMI"
+}
+cmp "$TMP/ko/$KMI/tr1inj_proto.ko" "$TMP/module-custom/preinit/kmod/tr1inj_proto.ko" \
+    || fail "custom customize.sh did not copy the module for a stock release"
+pass "custom ZIP is accepted on a stock release in the same KMI"
 
 if "$SCRIPT" --version "$SHA" --out "$TMP/noko.zip" >/dev/null 2>&1; then
     fail "packaging without --ko unexpectedly succeeded"

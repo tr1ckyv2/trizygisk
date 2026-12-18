@@ -2,10 +2,17 @@
 # Sourced by the KernelSU/KazeSU module installer after extraction.
 
 tr1inj_release="$(uname -r 2>/dev/null)"
-case "$tr1inj_release" in
-@RELEASE_CASES@
+tr1inj_version="${tr1inj_release%%-*}"
+tr1inj_major_minor="$(printf '%s' "$tr1inj_version" | awk -F. '{ if (NF >= 3) print $1 "." $2 }')"
+tr1inj_android="$(printf '%s' "$tr1inj_release" | sed -n 's/^[^-]*-android\([0-9][0-9]*\)-.*/\1/p')"
+if [ -z "$tr1inj_major_minor" ] || [ -z "$tr1inj_android" ]; then
+    abort "tr1inj_proto: cekirdek KMI'si belirlenemedi (uname -r: $tr1inj_release). Desteklenen KMI: @KMIS@."
+fi
+tr1inj_kmi="android${tr1inj_android}-${tr1inj_major_minor}"
+case "$tr1inj_kmi" in
+@KMI_CASES@
     *)
-        abort "tr1inj_proto: bu ZIP bu cekirdek icin degil (uname -r: $tr1inj_release). Desteklenen release: @RELEASES@."
+        abort "tr1inj_proto: bu ZIP bu cekirdek icin degil (uname -r: $tr1inj_release, KMI: $tr1inj_kmi). Desteklenen KMI: @KMIS@."
         ;;
 esac
 

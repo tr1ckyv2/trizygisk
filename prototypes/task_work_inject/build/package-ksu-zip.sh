@@ -269,7 +269,7 @@ for ((i = 0; i < ${#KO_KMIS[@]}; i++)); do
     KMIS="$kmis_join"
     rel_join="${RELEASES:+$RELEASES; }$kmi=$rel"
     RELEASES="$rel_join"
-    printf "    '%s') tr1inj_kmi='%s' ;;\n" "$rel" "$kmi" >> "$CASES"
+    printf "    '%s')\n        tr1inj_kmi='%s'\n        ;;\n" "$kmi" "$kmi" >> "$CASES"
     mkdir -p "$STAGE/ko/$kmi"
     cp "$path" "$STAGE/ko/$kmi/tr1inj_proto.ko"
     chmod 0644 "$STAGE/ko/$kmi/tr1inj_proto.ko"
@@ -301,7 +301,7 @@ sed \
     "$TEMPLATE_DIR/README.md.in" > "$STAGE/README.md"
 
 awk -v casesfile="$CASES" '
-    $0 == "@RELEASE_CASES@" {
+    $0 == "@KMI_CASES@" {
         while ((getline line < casesfile) > 0) print line
         close(casesfile)
         next

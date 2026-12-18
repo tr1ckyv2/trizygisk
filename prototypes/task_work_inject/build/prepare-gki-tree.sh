@@ -179,12 +179,31 @@ src_version="$(awk -F' = ' '
     || die "source version $src_version does not match release version $REL_VERSION"
 note "source version: $src_version"
 
-note "downloading official CI artifacts for build $BUILD_ID"
 artifact_base="https://ci.android.com/builds/submitted/${BUILD_ID}/kernel_aarch64/latest/raw"
-for artifact in kernel_aarch64_dot_config kernel_aarch64_Module.symvers abi_symbollist.raw; do
-    curl -fsSL --retry 3 -o "$WORK/$artifact" "$artifact_base/$artifact" \
-        || die "cannot download $artifact for build $BUILD_ID"
-done
+if [[ -n "$CACHE_DIR" ]]; then
+    artifact_cache="$CACHE_DIR/gki-artifacts-${BUILD_ID}"
+    mkdir -p "$artifact_cache"
+    for artifact in kernel_aarch64_dot_config kernel_aarch64_Module.symvers abi_symbollist.raw; do
+        if [[ -s "$artifact_cache/$artifact" ]]; then
+            note "using cached CI artifact $artifact (build $BUILD_ID)"
+        else
+            note "downloading official CI artifact $artifact (build $BUILD_ID) to cache"
+            tmp_artifact="$artifact_cache/$artifact.part.$$"
+            if ! curl -fsSL --retry 3 -o "$tmp_artifact" "$artifact_base/$artifact"; then
+                rm -f "$tmp_artifact"
+                die "cannot download $artifact for build $BUILD_ID"
+            fi
+            mv "$tmp_artifact" "$artifact_cache/$artifact"
+        fi
+        cp "$artifact_cache/$artifact" "$WORK/$artifact"
+    done
+else
+    note "downloading official CI artifacts for build $BUILD_ID"
+    for artifact in kernel_aarch64_dot_config kernel_aarch64_Module.symvers abi_symbollist.raw; do
+        curl -fsSL --retry 3 -o "$WORK/$artifact" "$artifact_base/$artifact" \
+            || die "cannot download $artifact for build $BUILD_ID"
+    done
+fi
 grep -q $'\tmodule_layout\t' "$WORK/kernel_aarch64_Module.symvers" \
     || die "official Module.symvers has no module_layout entry"
 grep -qx 'CONFIG_MODVERSIONS=y' "$WORK/kernel_aarch64_dot_config" \
