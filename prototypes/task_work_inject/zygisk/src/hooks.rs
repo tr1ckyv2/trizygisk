@@ -469,7 +469,7 @@ mod tests {
     #[test]
     fn makedev_and_maps_lookup_match_bionic_format() {
         assert_eq!(android_makedev(0xfe, 0x31), 0xfe31);
-        assert_eq!(android_makedev(0x100, 0x123), 0x1_0000_0123);
+        assert_eq!(android_makedev(0x100, 0x123), 0x11_0023);
         let maps = "7f0000000000-7f0000003000 r--p 00000000 fe:31 1234 /system/lib64/libc.so\n\
                    7f0000003000-7f0000006000 r-xp 00003000 fe:31 1234 /system/lib64/libc.so\n\
                    7f0000010000-7f0000011000 rw-p 00000000 00:00 0 [anon]\n";
