@@ -164,9 +164,9 @@ jobs:
               exit 1
             fi
           fi
-          gcc --version | head -n1
-          clang --version | head -n1
-          make --version | head -n1
+          gcc --version | sed -n 1p
+          clang --version | sed -n 1p
+          make --version | sed -n 1p
 
       - name: Prepare exact stock GKI tree
         run: |
