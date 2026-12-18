@@ -8,10 +8,12 @@
 //! sends the request while it still has zygote privileges. The companion waits
 //! for the app UID, then sends `PROTO_IOC_INJECT` to `/dev/tr1inj`. In
 //! `postAppSpecialize` the module waits (bounded) for the kernel marker write
-//! so its mapping stays loaded until the injection runs. It does not hook JNI
-//! or PLT symbols and does not change the preinit/lkmloader path.
+//! so its mapping stays loaded until the injection runs. JNI/PLT probe hooks
+//! run only for a target match and only when `zygisk/hook.conf` exists. The
+//! preinit/lkmloader path is unchanged.
 
 mod companion;
+mod hooks;
 mod log;
 mod procfs;
 mod protocol;
@@ -45,6 +47,32 @@ pub type ExemptFdFn = unsafe extern "C" fn(fd: c_int) -> bool;
 pub type ConnectCompanionFn = unsafe extern "C" fn(impl_: *mut c_void) -> c_int;
 /// C function pointer type for `ApiTable::getModuleDir`.
 pub type GetModuleDirFn = unsafe extern "C" fn(impl_: *mut c_void) -> c_int;
+/// C function pointer type for `ApiTable::setOption`.
+pub type SetOptionFn = unsafe extern "C" fn(impl_: *mut c_void, option: c_int);
+/// Zygisk `JNINativeMethod` layout.
+#[repr(C)]
+pub struct JniNativeMethod {
+    pub name: *const c_char,
+    pub signature: *const c_char,
+    pub fn_ptr: *mut c_void,
+}
+/// C function pointer type for `ApiTable::hookJniNativeMethods`.
+pub type HookJniNativeMethodsFn = unsafe extern "C" fn(
+    env: *mut c_void,
+    class_name: *const c_char,
+    methods: *mut JniNativeMethod,
+    num_methods: c_int,
+);
+/// C function pointer type for `ApiTable::pltHookRegister` (API v4+).
+pub type PltHookRegisterFn = unsafe extern "C" fn(
+    dev: u64,
+    inode: u64,
+    symbol: *const c_char,
+    new_func: *mut c_void,
+    old_func: *mut *mut c_void,
+);
+/// C function pointer type for `ApiTable::pltHookCommit`.
+pub type PltHookCommitFn = unsafe extern "C" fn() -> bool;
 /// C callback type for pre-app specialization.
 pub type PreAppSpecializeFn = unsafe extern "C" fn(module: *mut c_void, args: *mut c_void);
 /// C callback type for post-app specialization.
@@ -59,12 +87,12 @@ pub type PostServerSpecializeFn = unsafe extern "C" fn(module: *mut c_void, args
 pub struct ApiTable {
     pub impl_: *mut c_void,
     pub register_module: Option<RegisterModuleFn>,
-    pub hook_jni_native_methods: *mut c_void,
-    pub plt_hook_register: *mut c_void,
+    pub hook_jni_native_methods: Option<HookJniNativeMethodsFn>,
+    pub plt_hook_register: Option<PltHookRegisterFn>,
     pub exempt_fd: Option<ExemptFdFn>,
-    pub plt_hook_commit: *mut c_void,
+    pub plt_hook_commit: Option<PltHookCommitFn>,
     pub connect_companion: Option<ConnectCompanionFn>,
-    pub set_option: *mut c_void,
+    pub set_option: Option<SetOptionFn>,
     pub get_module_dir: Option<GetModuleDirFn>,
     pub get_flags: *mut c_void,
 }
@@ -113,6 +141,10 @@ struct ApiHandles {
     exempt_fd: Option<ExemptFdFn>,
     connect_companion: Option<ConnectCompanionFn>,
     get_module_dir: Option<GetModuleDirFn>,
+    set_option: Option<SetOptionFn>,
+    hook_jni_native_methods: Option<HookJniNativeMethodsFn>,
+    plt_hook_register: Option<PltHookRegisterFn>,
+    plt_hook_commit: Option<PltHookCommitFn>,
 }
 
 // SAFETY: The handles are only read from Zygisk callbacks in the owning
@@ -162,6 +194,10 @@ unsafe fn register_with(table: *mut ApiTable, env: *mut c_void) -> bool {
             exempt_fd: api.exempt_fd,
             connect_companion: api.connect_companion,
             get_module_dir: api.get_module_dir,
+            set_option: api.set_option,
+            hook_jni_native_methods: api.hook_jni_native_methods,
+            plt_hook_register: api.plt_hook_register,
+            plt_hook_commit: api.plt_hook_commit,
         };
         if let Ok(mut guard) = API_HANDLES.lock() {
             *guard = Some(handles);
@@ -261,15 +297,32 @@ unsafe extern "C" fn pre_app_specialize(_module: *mut c_void, args: *mut c_void)
         return;
     }
     let config = target::read_target_config(dir_fd);
+    let matched = config
+        .as_deref()
+        .map(|text| target::target_matches(text, &process_name))
+        .unwrap_or(false);
+    let hook_config = if matched {
+        hooks::read_hook_config(dir_fd)
+    } else {
+        None
+    };
     unsafe {
         close(dir_fd);
     }
-    let Some(config) = config else {
-        return;
-    };
-    if !target::target_matches(&config, &process_name) {
+    if !matched {
         return;
     }
+    hooks::activate(
+        hook_config.as_deref(),
+        &hooks::HookApi {
+            impl_: handles.impl_,
+            env: handles.env,
+            set_option: handles.set_option,
+            hook_jni: handles.hook_jni_native_methods,
+            plt_register: handles.plt_hook_register,
+            plt_commit: handles.plt_hook_commit,
+        },
+    );
     let Some(connect_companion) = handles.connect_companion else {
         log::warn(&format!(
             "target match process={process_name} but connect_companion api missing"
@@ -449,12 +502,12 @@ mod tests {
         ApiTable {
             impl_: ptr::null_mut(),
             register_module,
-            hook_jni_native_methods: ptr::null_mut(),
-            plt_hook_register: ptr::null_mut(),
+            hook_jni_native_methods: None,
+            plt_hook_register: None,
             exempt_fd: None,
-            plt_hook_commit: ptr::null_mut(),
+            plt_hook_commit: None,
             connect_companion: None,
-            set_option: ptr::null_mut(),
+            set_option: None,
             get_module_dir: None,
             get_flags: ptr::null_mut(),
         }

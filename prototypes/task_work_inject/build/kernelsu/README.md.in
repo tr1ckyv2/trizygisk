@@ -31,17 +31,21 @@ ile sonraki açılışta yüklenir.
 Varsayılan olarak dört specialize geri çağrısı da etkisizdir ve hiçbir
 JNI/PLT kancası kurmaz. Yalnız modül dizininde `zygisk/target.conf` varsa ve
 uygulama süreç adı bu dosyada yazıyorsa `preAppSpecialize` kök companion
-soketini açar ve saklar; `postAppSpecialize` uygulama UID'si etkin olduktan
-sonra companion'dan `/dev/tr1inj` üzerine `PROTO_IOC_INJECT` ioctl'ini ister.
-Companion PID/başlangıç zamanı/etkin UID'yi `/proc/<pid>` üzerinden doğrular
-ve hedef adresin yazılabilir bir eşleme içinde olduğunu denetler. Bu dosya
-ZIP'te yoktur; kurulum enjeksiyon yapmaz.
+soketini açar, enjeksiyon isteğini zygote yetkisiyle gönderir ve varsa
+`zygisk/hook.conf` içindeki probe kancalarını kurar. Companion hedef UID
+etkin olana kadar bekler ve `/dev/tr1inj` üzerine `PROTO_IOC_INJECT`
+ioctl'ini gönderir. `postAppSpecialize` enjeksiyonun yazdığı marker değerini
+en fazla 2 saniye bekler. Companion PID/başlangıç zamanı/etkin UID'yi
+`/proc/<pid>` üzerinden doğrular ve hedef adresin yazılabilir bir eşleme
+içinde olduğunu denetler. Bu dosyalar ZIP'te yoktur; kurulum enjeksiyon
+yapmaz ve kanca kurmaz.
 
 ## Bu ne YAPMAZ?
 
 - Zygisk modülü varsayılan olarak etkisizdir: `zygisk/target.conf` yoksa
   companion'a bağlanmaz ve hiçbir uygulamaya dokunmaz. JNI/PLT kancası
-  kurmaz.
+  yalnız hedef eşleşmesi ve `zygisk/hook.conf` birlikte varsa kurulur;
+  `hook.conf` yoksa kanca API'si çağrılmaz.
 - Hedef seçici dosya yalnız açıkça oluşturulursa companion yolu çalışır;
   bu da otomatik toplu enjeksiyon değildir. Companion yalnız PID/başlangıç
   zamanı/etkin UID (`>= 10000`) ve yazılabilir hedef adres doğrulandıktan
@@ -60,10 +64,23 @@ ZIP'te yoktur; kurulum enjeksiyon yapmaz.
   `zygisk/target.conf` dosyasıdır; dosya yoksa hiçbir şey yapmaz. Biçim:
   satır başına bir süreç adı (ör. `com.example.app`), boş satırlar ve `#`
   yorumları yok sayılır. Dosya ZIP'te yoktur; kullanıcı modül dizininde
-  oluşturur. Eşleşen süreçte `preAppSpecialize` kök companion soketini açar,
-  `postAppSpecialize` enjeksiyon isteğini gönderir. Protokol 48 baytlık
-  istek ve 24 baytlık yanıt kullanır; companion PID/başlangıç zamanı/etkin
-  UID ve yazılabilir adres aralığını doğrular.
+  oluşturur. Eşleşen süreçte `preAppSpecialize` kök companion soketini açar
+  ve enjeksiyon isteğini gönderir; companion UID etkin olunca ioctl yapar,
+  `postAppSpecialize` marker değerini bekler. Protokol 48 baytlık istek ve
+  24 baytlık yanıt kullanır; companion PID/başlangıç zamanı/etkin UID ve
+  yazılabilir adres aralığını doğrular.
+  Aynı eşleşen süreçte `zygisk/hook.conf` varsa opt-in probe kancaları
+  kurulur; dosya yoksa kanca API'leri hiç çağrılmaz. Biçim (boş satırlar ve
+  `#` yorumları yok sayılır, bilinmeyen satırlar atlanır, en fazla bir `plt`
+  ve bir `jni` satırı kullanılır):
+  - `plt <kütüphane> <sembol>` — `/proc/self/maps` içinde yol veya dosya adı
+    sonuyla eşleşen kütüphanede argümansız `int` döndüren PLT sembolü; ör.
+    `plt libc.so getpid`. Probe ilk çağrıda log yazar ve orijinali çağırır.
+  - `jni <sınıf> <metot> ()V` — belirtilen sınıfın `()V` imzalı native
+    metoduna probe koyar; ör. `jni com.example.Main probe ()V`. Probe ilk
+    çağrıda log yazar ve orijinali çağırır. Yalnız `()V` imzası desteklenir.
+  Kancalar kurulunca modülün kütüphanesi `DLCLOSE_MODULE_LIBRARY` seçeneğiyle
+  süreçte tutulur; `hook.conf` ZIP'te yoktur.
 - `preinit/bin/lkmloader` — `arm64-v8a` için Android NDK ile statik derlenmiş
   `lkmloader` ikilisi. Kaynak: [Rouyashiki/lkmloader](https://github.com/Rouyashiki/lkmloader)
   (vendored kopya: `kernelsu/lkmloader/`), MIT lisansı; Copyright (c) 2026

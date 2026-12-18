@@ -34,12 +34,12 @@ pub fn target_matches(text: &str, process_name: &str) -> bool {
     !process_name.is_empty() && parse_targets(text).iter().any(|name| name == process_name)
 }
 
-/// Read `zygisk/target.conf` relative to the module directory fd.
-pub fn read_target_config(module_dir_fd: RawFd) -> Option<String> {
+/// Read a small configuration file relative to the module directory fd.
+pub(crate) fn read_config_file(module_dir_fd: RawFd, relative_path: &str) -> Option<String> {
     if module_dir_fd < 0 {
         return None;
     }
-    let path = CString::new(TARGET_CONFIG_PATH).ok()?;
+    let path = CString::new(relative_path).ok()?;
     let fd = unsafe { openat(module_dir_fd, path.as_ptr(), O_RDONLY | O_CLOEXEC) };
     if fd < 0 {
         return None;
@@ -54,6 +54,11 @@ pub fn read_target_config(module_dir_fd: RawFd) -> Option<String> {
         return None;
     }
     String::from_utf8(bytes).ok()
+}
+
+/// Read `zygisk/target.conf` relative to the module directory fd.
+pub fn read_target_config(module_dir_fd: RawFd) -> Option<String> {
+    read_config_file(module_dir_fd, TARGET_CONFIG_PATH)
 }
 
 #[cfg(test)]
